@@ -399,11 +399,11 @@ pub async fn active_ticket_matches(
     user_id: UserId,
     target_id: TargetId,
 ) -> Result<bool, WarpgateError> {
-    Ok(active_approved_tickets(user_id, target_id)
+    let ticket = active_approved_tickets(user_id, target_id)
         .filter(e::Ticket::Column::Id.eq(ticket_id))
         .one(db)
-        .await?
-        .is_some())
+        .await?;
+    Ok(ticket.is_some())
 }
 
 /// Recreate the authorization for a session that has already spent its use.

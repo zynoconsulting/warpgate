@@ -84,29 +84,34 @@ pub async fn open_or_lookup(
     target: &Target,
     node_id: Option<NodeId>,
     ticket_id: Option<Uuid>,
-) -> Result<TargetSessionOpenOutcome, WarpgateError> {
+) -> Result<(TargetSessionOpenOutcome, Option<super::Ticket::Model>), WarpgateError> {
     use sea_orm::ActiveValue::Set;
 
     let transaction = begin_write(db).await?;
     // Take the ticket lock before the session lock, the same order used by
     // ticket revocation. A revoked or expired grant cannot admit a late session.
-    if let Some(id) = ticket_id {
-        let ticket = super::Ticket::lock_for_update(&transaction, id).await?;
-        if !ticket.is_some_and(|ticket| {
-            ticket.target_id == target.id
-                && ticket
-                    .expiry
-                    .is_none_or(|expiry| expiry > OffsetDateTime::now_utc())
-        }) {
-            return Err(WarpgateError::InvalidTicket(id));
+    let ticket = match ticket_id {
+        Some(id) => {
+            let row = super::Ticket::lock_for_update(&transaction, id).await?;
+            Some(row.ok_or(WarpgateError::InvalidTicket(id))?)
         }
-    }
+        None => None,
+    };
     let Some(parent) = super::UserSession::lock_for_update(&transaction, user_session_id).await?
     else {
         return Err(WarpgateError::UserSessionEnded);
     };
     if parent.ended.is_some() {
         return Err(WarpgateError::UserSessionEnded);
+    }
+    if let Some(ticket) = &ticket
+        && (ticket.target_id != target.id
+            || parent.user_id != Some(ticket.user_id)
+            || ticket
+                .expiry
+                .is_some_and(|expiry| expiry <= OffsetDateTime::now_utc()))
+    {
+        return Err(WarpgateError::InvalidTicket(ticket.id));
     }
 
     let snapshot = serde_json::to_value(target.redacted())?;
@@ -136,10 +141,10 @@ pub async fn open_or_lookup(
     transaction.commit().await?;
 
     if row.id == preferred_id {
-        return Ok(TargetSessionOpenOutcome::Created(row));
+        return Ok((TargetSessionOpenOutcome::Created(row), ticket));
     }
 
-    Ok(TargetSessionOpenOutcome::AlreadyExists(row))
+    Ok((TargetSessionOpenOutcome::AlreadyExists(row), ticket))
 }
 
 pub async fn is_open(

@@ -119,7 +119,8 @@ impl Services {
         ticket_id: Uuid,
     ) -> Result<(), WarpgateError> {
         let txn = begin_write(&self.db).await?;
-        if Ticket::lock_for_update(&txn, ticket_id).await?.is_none() {
+        let ticket = Ticket::lock_for_update(&txn, ticket_id).await?;
+        if ticket.is_none() {
             return Ok(());
         }
         let mut admitted = TargetSession::open_user_sessions_admitted_by_tickets(
