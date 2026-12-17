@@ -157,6 +157,7 @@ export const possibleCredentials: Record<string, Set<CredentialKind>> = {
     ]),
     kubernetes: new Set([
         CredentialKind.Certificate,
+        CredentialKind.Sso,
         CredentialKind.WebUserApproval,
     ]),
     vnc: new Set([
