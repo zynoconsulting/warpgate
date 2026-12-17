@@ -359,17 +359,10 @@ pub async fn authorize_with_active_ticket(
     if target.options.protocol() != identity.protocol() {
         return Ok(None);
     }
-    let role_granted = services
-        .config_provider
-        .authorize_target_by_id(identity.user_info().id, target.id)
-        .await?;
-    if role_granted {
-        return Ok(Some(TargetAuthorization::new(
-            identity.user_info().clone(),
-            target,
-            identity.protocol(),
-            None,
-        )));
+    let role_grant =
+        authorize_for_target(services.config_provider.as_ref(), identity, target.clone()).await?;
+    if role_grant.is_some() {
+        return Ok(role_grant);
     }
 
     let tickets = active_approved_tickets(identity.user_info().id, target.id)
@@ -716,6 +709,54 @@ mod tests {
             ticket_id,
             Secret::new("t1cket".to_string()),
         )
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn only_the_original_manually_approved_ticket_can_resume_account_access() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let (db, _, target, ticket_id, _) = ticket_fixture(false, Some(0)).await;
+        let ticket = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let identity = AuthorizedIdentity::for_authenticated_session(
+            AuthStateUserInfo {
+                id: ticket.user_id,
+                username: "alice".into(),
+            },
+            Protocol::Http,
+        );
+        for (origin, allowed) in [
+            (e::Ticket::TicketOrigin::AdminIssued, false),
+            (e::Ticket::TicketOrigin::RoleAccess, false),
+            (e::Ticket::TicketOrigin::AdminApproved, true),
+        ] {
+            let updated = e::Ticket::ActiveModel {
+                id: Set(ticket_id),
+                origin: Set(origin),
+                ..Default::default()
+            };
+            updated.update(&db).await.unwrap();
+            let resumed = resume_active_ticket(&db, &identity, target.clone(), ticket_id)
+                .await
+                .unwrap();
+            assert_eq!(resumed.is_some(), allowed);
+            assert_eq!(
+                active_ticket_matches(&db, Uuid::new_v4(), identity.user_info().id, target.id)
+                    .await
+                    .unwrap(),
+                false
+            );
+        }
+        let ticket = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.uses_left, Some(0));
     }
 
     /// A ticket's spend is atomic with its authorization, gated target or not:
