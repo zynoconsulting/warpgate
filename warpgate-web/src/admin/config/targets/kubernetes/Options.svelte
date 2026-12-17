@@ -19,6 +19,35 @@
     }
 
     let { id, name, options = $bindable() }: Props = $props()
+
+    function getCertificateUsername() {
+        return options.auth.kind === 'EphemeralCertificate'
+            ? (options.auth.username ?? '')
+            : ''
+    }
+
+    function setCertificateUsername(username: string) {
+        if (options.auth.kind === 'EphemeralCertificate') {
+            options.auth.username = username || undefined
+        }
+    }
+
+    function setAuthKind(kind: typeof options.auth.kind) {
+        switch (kind) {
+            case 'Certificate':
+                options.auth = { kind, certificate: '', privateKey: '' }
+                break
+            case 'Token':
+                options.auth = { kind, token: '' }
+                break
+            case 'IamRole':
+                options.auth = { kind }
+                break
+            case 'EphemeralCertificate':
+                options.auth = { kind, validitySeconds: 300 }
+                break
+        }
+    }
 </script>
 
 <Section title="Connection" id="connection">
@@ -37,9 +66,10 @@
 
 <Section title="Authentication" id="authentication">
     <FormGroup floating label="Auth Type">
-        <select class="form-control" bind:value={options.auth.kind}>
+        <select class="form-control" bind:value={() => options.auth.kind, setAuthKind}>
             <option value="Certificate">Certificate</option>
             <option value="Token">Token</option>
+            <option value="EphemeralCertificate">Ephemeral client certificate</option>
             {#if $serverInfo?.runningOnEc2}
                 <option value="IamRole">IAM Role</option>
             {/if}
@@ -76,6 +106,29 @@
                 name,
             }}
         />
+    {/if}
+
+    {#if options.auth.kind === 'EphemeralCertificate'}
+        <InfoBox>
+            Add the Warpgate instance CA to the cluster's client CA bundle
+            before enabling this mode.
+        </InfoBox>
+        <FormGroup floating label="Certificate validity (seconds)">
+            <input
+                class="form-control"
+                type="number"
+                min="60"
+                max="600"
+                bind:value={options.auth.validitySeconds}
+            >
+        </FormGroup>
+        <FormGroup floating label="Kubernetes username (optional)">
+            <input
+                class="form-control"
+                placeholder="warpgate-operator"
+                bind:value={getCertificateUsername, setCertificateUsername}
+            >
+        </FormGroup>
     {/if}
 
     <FormGroup floating label="Impersonate-* headers">

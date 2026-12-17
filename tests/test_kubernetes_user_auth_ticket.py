@@ -4,9 +4,12 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import ssl
 import subprocess
+from threading import Thread
 import time
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -121,6 +124,56 @@ def open_kubernetes_session_id(api, username):
         s.id for s in api.get_sessions(username=username).items
         if s.protocol == "Kubernetes" and s.ended is None
     )
+
+
+def test_ephemeral_kubernetes_client_certificate_uses_configured_identity(shared_wg):
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            subject = dict(part[0] for part in self.connection.getpeercert()["subject"])
+            body = json.dumps(subject).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with admin_client(f"https://localhost:{shared_wg.http_port}") as api:
+        upstream_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        upstream_tls.load_cert_chain("certs/tls.certificate.pem", "certs/tls.key.pem")
+        upstream_tls.load_verify_locations(cadata=api.get_instance_ca_certificate().certificate_pem)
+        upstream_tls.verify_mode = ssl.CERT_REQUIRED
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+            upstream.socket = upstream_tls.wrap_socket(upstream.socket, server_side=True)
+            thread = Thread(target=upstream.serve_forever, daemon=True)
+            thread.start()
+            try:
+                target = api.create_target(sdk.TargetDataRequest(
+                    name=f"k8s-ephemeral-{uuid4()}",
+                    require_approval=False,
+                    ticket_requests_disabled=False,
+                    ticket_require_approval=False,
+                    options=sdk.TargetOptions(sdk.TargetOptionsTargetKubernetesOptions(
+                        kind="Kubernetes",
+                        cluster_url=f"https://127.0.0.1:{upstream.server_port}",
+                        tls=sdk.Tls(mode=sdk.TlsMode.REQUIRED, verify=False),
+                        auth=sdk.KubernetesTargetAuth(
+                            sdk.KubernetesTargetAuthKubernetesTargetEphemeralCertificateAuth(
+                                kind="EphemeralCertificate",
+                                validity_seconds=300,
+                                username="warpgate-test-operator",
+                            )
+                        ),
+                    )),
+                ))
+                user = api.create_user(sdk.CreateUserRequest(username=f"ephemeral-{uuid4()}"))
+                _, token = role_access_token(shared_wg, api, user, target)
+                response = bearer_request(shared_wg, token, f"/{target.name}/version")
+                assert response.status_code == 200, response.text
+                assert response.json() == {"commonName": "warpgate-test-operator"}
+            finally:
+                upstream.shutdown()
+                thread.join()
 
 
 def test_ticket_selects_target_and_shares_one_use(shared_wg, ticket_setup):
