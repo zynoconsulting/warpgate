@@ -19,8 +19,8 @@ use crate::approvals::{GateOutcome, GatedConnection};
 use crate::auth::{submit_credential, unless_refused};
 use crate::auth_state_store::TIMEOUT;
 use crate::{
-    ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, authorize_and_spend_ticket,
-    authorize_for_target_by_name, wait_for_auth_completion,
+    ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization,
+    authorize_and_spend_ticket, authorize_with_active_ticket, wait_for_auth_completion,
 };
 
 /// Credential kinds the database protocols can collect. In-browser approval
@@ -225,18 +225,18 @@ async fn authorize_user<T: DbAuthTransport>(
                     return Ok(None);
                 };
 
-                let Some(authorization) = authorize_for_target_by_name(
-                    services.config_provider.as_ref(),
-                    &identity,
-                    target_name,
-                )
-                .await?
-                else {
+                let target = services
+                    .config_provider
+                    .get_target_by_name(target_name)
+                    .await?;
+                let authorization = match target {
+                    Some(target) => {
+                        authorize_with_active_ticket(services, &identity, target).await?
+                    }
+                    None => None,
+                };
+                let Some(authorization) = authorization else {
                     warn!("Target {target_name} not authorized for user {username}");
-                    services
-                        .login_protection
-                        .note_failed_login(remote_ip, username, T::PROTOCOL, "password")
-                        .await;
                     transport.send_denied().await?;
                     return Ok(None);
                 };
