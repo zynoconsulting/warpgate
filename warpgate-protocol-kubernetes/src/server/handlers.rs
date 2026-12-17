@@ -480,16 +480,14 @@ async fn _handle_normal_request_inner(
         handle,
     } = request;
     let k8s_options = target.options();
-    let (certificate_user, max_age) = match &k8s_options.auth {
+    let (certificate_session, max_age) = match &k8s_options.auth {
         warpgate_common::KubernetesTargetAuth::EphemeralCertificate(auth) => (
-            auth.username
-                .is_none()
-                .then(|| audit_subject.username.clone()),
+            Some(session.id()),
             Duration::from_secs(u64::from(auth.validity_seconds.saturating_sub(15))),
         ),
         _ => (None, Duration::MAX),
     };
-    let cache_key = (target.id, certificate_user);
+    let cache_key = (target.id, certificate_session);
     let client = upstream_clients
         .get_or_build_with_max_age(&cache_key, k8s_options, max_age, || async {
             create_authenticated_client(

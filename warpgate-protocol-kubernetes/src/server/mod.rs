@@ -7,7 +7,9 @@ use futures::future::BoxFuture;
 use poem::{EndpointExt, Route, Server};
 use rustls::ServerConfig;
 use tracing::info;
-use warpgate_common::{ListenEndpoint, Protocol, TargetId, TargetKubernetesOptions};
+use warpgate_common::{
+    ListenEndpoint, Protocol, TargetId, TargetKubernetesOptions, TargetSessionId,
+};
 use warpgate_common_http::HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN;
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_core::Services;
@@ -29,9 +31,9 @@ use warpgate_common_http::errors::render_errors;
 /// Cached client reuse time limit, itself limited by the credential lifetime (e.g. EKS token)
 const UPSTREAM_CLIENT_MAX_AGE: Duration = Duration::from_mins(5);
 
-/// Dynamic certificate identities also key the cache by the authenticated username.
+/// Scope ephemeral clients to the target session that owns the certificate.
 type UpstreamClientCache = warpgate_common_cache::Cache<
-    (TargetId, Option<String>),
+    (TargetId, Option<TargetSessionId>),
     TargetKubernetesOptions,
     reqwest::Client,
 >;
