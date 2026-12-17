@@ -7,6 +7,7 @@
     import { stringifyError } from 'common/errors'
     import { routeQueryParams } from 'common/helpers'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import { api, type ExistingApiToken } from 'gateway/lib/api'
     import Fa from 'svelte-fa'
     import CreateApiTokenModal from './CreateApiTokenModal.svelte'
@@ -38,16 +39,11 @@
         lastCreatedSecret = undefined
     }
 
-    async function createToken(
-        label: string,
-        expiry: Date,
-        userApi: boolean,
-        adminApi: boolean,
-    ) {
+    async function createToken(label: string, expiry: Date) {
         try {
             error = undefined
             const { secret, token } = await api.createApiToken({
-                newApiToken: { label, expiry, userApi, adminApi },
+                newApiToken: { label, expiry },
             })
             lastCreatedSecret = secret
             tokens = [...tokens, token]
@@ -70,6 +66,11 @@
         Create token
     </Button>
 </div>
+
+<OnboardingHint>
+    Warpgate has full REST API coverage, as well as a Terraform provider and a
+    community-maintained Kubernetes operator.
+</OnboardingHint>
 
 {#if error}
     <Alert color="danger">{error}</Alert>
@@ -97,12 +98,6 @@
                 <div class="list-group-item d-flex align-items-center pr-0">
                     <Fa fw icon={faKey} />
                     <span class="label ms-3">{token.label}</span>
-                    {#if token.userApi}
-                        <Badge color="secondary" class="ms-2">User API</Badge>
-                    {/if}
-                    {#if token.adminApi}
-                        <Badge color="secondary" class="ms-2">Admin API</Badge>
-                    {/if}
                     {#if token.expiry.getTime() < now}
                         <Badge color="danger" class="ms-2">Expired</Badge>
                     {:else}

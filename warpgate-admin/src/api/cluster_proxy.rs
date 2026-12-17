@@ -74,11 +74,8 @@ fn request_authorization_as_forwarded_identity_headers(
         X_WARPGATE_CLUSTER_IDENTITY.clone(),
         user.user_id().to_string(),
     )];
-    if let RequestAuthorization::UserToken { permissions, .. } = auth {
-        headers.push((
-            X_WARPGATE_CLUSTER_IDENTITY_TOKEN.clone(),
-            serde_json::json!(permissions).to_string(),
-        ));
+    if matches!(auth, RequestAuthorization::UserToken { .. }) {
+        headers.push((X_WARPGATE_CLUSTER_IDENTITY_TOKEN.clone(), "1".into()));
     }
     headers
 }
@@ -309,8 +306,7 @@ pub async fn forward_websocket(
 fn path_and_query(req: &Request) -> String {
     req.original_uri()
         .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_default()
+        .map_or_default(|p| p.as_str().to_string())
 }
 
 /// Cluster-hop header filter: everything the general proxy deny-list blocks
@@ -383,7 +379,6 @@ mod tests {
         let token = RequestAuthorization::UserToken {
             user_id: UserId(Uuid::nil()),
             username: "alice".into(),
-            permissions: warpgate_common::ApiTokenPermissions::default(),
         };
         assert_eq!(
             names(token),
@@ -394,28 +389,5 @@ mod tests {
         );
 
         assert!(names(RequestAuthorization::AdminToken).is_empty());
-    }
-
-    #[test]
-    fn forwarded_identity_keeps_token_api_permissions() {
-        for (user_api, admin_api) in [(true, false), (false, true), (true, true)] {
-            let auth = RequestAuthorization::UserToken {
-                user_id: UserId(Uuid::nil()),
-                username: "alice".into(),
-                permissions: warpgate_common::ApiTokenPermissions {
-                    user_api,
-                    admin_api,
-                },
-            };
-            let forwarded = headers(&auth);
-            let (_, value) = forwarded
-                .iter()
-                .find(|(name, _)| name == &X_WARPGATE_CLUSTER_IDENTITY_TOKEN)
-                .unwrap();
-            let permissions: warpgate_common::ApiTokenPermissions =
-                serde_json::from_str(value).unwrap();
-            assert_eq!(permissions.user_api, user_api);
-            assert_eq!(permissions.admin_api, admin_api);
-        }
     }
 }

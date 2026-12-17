@@ -1,30 +1,19 @@
 //! What applying a fileset would change. Pure: the caller loads the current
 //! rows, so every case is a test on plain values.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use serde::Serialize;
-use serde_json::{Value, json};
 use uuid::Uuid;
-use warpgate_common::{
-    MaybeSecretRef, ProviderId, StoredSecrets, TargetOptions, public_key_of_pem,
-};
+use warpgate_common::encryption::EncryptionError;
+use warpgate_common::{ProviderId, TargetOptions};
 use warpgate_db_entities::ProviderSync::{PlanAction, PlannedChange, PlannedField, SyncPlan};
-
-use crate::diagnostic::{Path, Segment};
-use crate::types::{
-    Resource, ResourceKind, RoleSpec, SshClientKeySpec, TargetGroupSpec, TargetSpec,
+use warpgate_resources::{
+    Comparable, ComparableValues, FieldChange, ResourceKind, RoleSpec, Row, SshClientKeySpec,
+    TargetGroupSpec, TargetSpec, ValueChange, compare_target, key_identity,
 };
 
-/// A row as it is in the database, with its references by name
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Row<S> {
-    pub id: Uuid,
-    pub name: String,
-    pub provider: Option<ProviderId>,
-    pub live: S,
-}
+use crate::types::Resource;
 
 #[derive(Clone, Debug, Default)]
 pub struct Current {
@@ -32,22 +21,6 @@ pub struct Current {
     pub roles: Vec<Row<RoleSpec>>,
     pub targets: Vec<Row<TargetSpec>>,
     pub ssh_client_keys: Vec<Row<SshClientKeySpec>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ValueChange {
-    Value {
-        from: Value,
-        to: Value,
-    },
-    /// The values of a credential are never part of a plan
-    Credential,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldChange {
-    pub path: Path,
-    pub change: ValueChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,12 +46,15 @@ pub enum Change {
     Collision {
         kind: ResourceKind,
         name: String,
+        id: Uuid,
         owner: Option<ProviderId>,
     },
     /// The row is this provider's, but the change isn't made
     Blocked {
         kind: ResourceKind,
         name: String,
+        /// `None` for a resource that has no row yet
+        id: Option<Uuid>,
         reason: String,
     },
     /// This provider's row that no resource describes any more, kept because
@@ -86,6 +62,7 @@ pub enum Change {
     Guarded {
         kind: ResourceKind,
         name: String,
+        id: Uuid,
         reason: String,
     },
     /// This provider's row that no resource describes any more, kept because
@@ -133,6 +110,20 @@ impl Change {
             | Self::Guarded { kind, .. }
             | Self::WouldPrune { kind, .. }
             | Self::Delete { kind, .. } => *kind,
+        }
+    }
+
+    /// The row the change is about, if it exists
+    pub const fn id(&self) -> Option<Uuid> {
+        match self {
+            Self::Create(_) | Self::Unchanged { .. } => None,
+            Self::Blocked { id, .. } => *id,
+            Self::Update { id, .. }
+            | Self::Adopt { id, .. }
+            | Self::Collision { id, .. }
+            | Self::Guarded { id, .. }
+            | Self::WouldPrune { id, .. }
+            | Self::Delete { id, .. } => Some(*id),
         }
     }
 
@@ -193,34 +184,25 @@ impl Plan {
     }
 }
 
-/// A row, or a resource, reduced to what the diff compares
-struct Compared {
-    value: Value,
-    credentials: HashSet<Path>,
-    protocol: Option<String>,
-}
-
 struct LiveRow<'a> {
     id: Uuid,
     name: &'a str,
     provider: Option<ProviderId>,
-    compared: Compared,
+    /// The error is why the resource can't be planned
+    compared: Result<ComparableValues, String>,
 }
 
 pub fn plan(provider: ProviderId, desired: &[Resource], current: &Current, prune: Prune) -> Plan {
     let references = References::new(desired, current);
     let ssh_targets = ssh_target_names(desired, current);
     let rows: HashMap<ResourceKind, Vec<LiveRow<'_>>> = [
-        (ResourceKind::TargetGroup, live_rows(&current.groups, plain)),
-        (ResourceKind::Role, live_rows(&current.roles, plain)),
+        (ResourceKind::TargetGroup, live_rows(&current.groups)),
+        (ResourceKind::Role, live_rows(&current.roles)),
         (
             ResourceKind::SshClientKey,
-            live_rows(&current.ssh_client_keys, compare_client_key),
+            live_rows(&current.ssh_client_keys),
         ),
-        (
-            ResourceKind::Target,
-            live_rows(&current.targets, |s| compare_target(s, None)),
-        ),
+        (ResourceKind::Target, live_rows(&current.targets)),
     ]
     .into_iter()
     .collect();
@@ -238,7 +220,7 @@ pub fn plan(provider: ProviderId, desired: &[Resource], current: &Current, prune
     for resource in desired {
         let kind = ResourceKind::from(resource);
         let name = &resource.metadata().name;
-        let candidates = rows.get(&kind).map(Vec::as_slice).unwrap_or_default();
+        let candidates = rows.get(&kind).map_or_default(Vec::as_slice);
         let row = references
             .row(kind, name)
             .and_then(|(id, _)| candidates.iter().find(|row| row.id == id))
@@ -250,17 +232,19 @@ pub fn plan(provider: ProviderId, desired: &[Resource], current: &Current, prune
         if let Some(row) = row {
             matched.insert(row.id);
         }
-        if let Resource::Target(target) = resource
-            && let Some(reason) = unresolved_reference(&target.spec, &references, &ssh_targets)
-        {
-            changes.push(Change::Blocked {
-                kind,
-                name: name.clone(),
-                reason,
-            });
-            continue;
-        }
-        let Some(row) = row else {
+        let (wanted, live) = match compare(resource, row, &references, &ssh_targets) {
+            Ok(compared) => compared,
+            Err(reason) => {
+                changes.push(Change::Blocked {
+                    kind,
+                    name: name.clone(),
+                    id: row.map(|row| row.id),
+                    reason,
+                });
+                continue;
+            }
+        };
+        let Some((row, live)) = row.zip(live) else {
             changes.push(Change::Create(resource.clone()));
             continue;
         };
@@ -272,32 +256,25 @@ pub fn plan(provider: ProviderId, desired: &[Resource], current: &Current, prune
                 changes.push(Change::Collision {
                     kind,
                     name: name.clone(),
+                    id: row.id,
                     owner,
                 });
                 continue;
             }
         };
 
-        let wanted = compare_resource(resource, &references);
-        if wanted.protocol != row.compared.protocol {
+        if protocol(&wanted) != protocol(live) {
             changes.push(Change::Blocked {
                 kind,
                 name: name.clone(),
+                id: Some(row.id),
                 reason: "a target's protocol cannot change; remove the target and create it again"
                     .into(),
             });
             continue;
         }
 
-        let credentials = &wanted.credentials | &row.compared.credentials;
-        let mut fields = Vec::new();
-        diff(
-            &row.compared.value,
-            &wanted.value,
-            &mut Vec::new(),
-            &credentials,
-            &mut fields,
-        );
+        let fields = live.changes_to(&wanted);
         changes.push(match (adopting, fields.is_empty()) {
             (true, _) => Change::Adopt {
                 id: row.id,
@@ -338,11 +315,13 @@ pub fn plan(provider: ProviderId, desired: &[Resource], current: &Current, prune
             (_, Some(target)) => Change::Blocked {
                 kind,
                 name,
+                id: Some(id),
                 reason: format!("removed from the source, but Target `{target}` still refers to it"),
             },
             (Prune::On, None) if guard_trips => Change::Guarded {
                 kind,
                 name,
+                id,
                 reason: format!(
                     "removed from the source, but deleting {deleting} of {} managed resources at once needs a forced sync",
                     owned.len()
@@ -369,17 +348,15 @@ const fn apply_order(kind: ResourceKind) -> u8 {
     }
 }
 
-fn live_rows<S>(rows: &[Row<S>], compare: impl Fn(&S) -> Compared) -> Vec<LiveRow<'_>> {
+fn live_rows<S: Comparable>(rows: &[Row<S>]) -> Vec<LiveRow<'_>> {
     rows.iter()
-        .map(|row| {
-            let mut compared = compare(&row.live);
-            set_name(&mut compared.value, &row.name);
-            LiveRow {
-                id: row.id,
-                name: &row.name,
-                provider: row.provider,
-                compared,
-            }
+        .map(|row| LiveRow {
+            id: row.id,
+            name: &row.name,
+            provider: row.provider,
+            compared: row
+                .compared()
+                .map_err(|error| format!("its stored credential is unreadable: {error}")),
         })
         .collect()
 }
@@ -442,7 +419,7 @@ impl References {
         let rows = self.rows.get(&(kind, name.to_lowercase()))?;
         rows.iter()
             .find(|(_, row)| row == name)
-            .or(rows.first())
+            .or_else(|| rows.first())
             .map(|(id, row)| (*id, row.as_str()))
     }
 
@@ -534,103 +511,62 @@ fn references_of(spec: &TargetSpec) -> impl Iterator<Item = (ResourceKind, &Stri
         )
 }
 
-/// Why a target's references can't be resolved, if they can't
-// ponytail: a jump host loop through server-side targets isn't detected here;
-// validate catches loops within the files
-fn unresolved_reference(
+/// Raw comparison values for a planned resource and its managed instance
+fn compare<'r>(
+    resource: &Resource,
+    row: Option<&'r LiveRow<'_>>,
+    references: &References,
+    ssh_targets: &HashSet<String>,
+) -> Result<(ComparableValues, Option<&'r ComparableValues>), String> {
+    let wanted = compare_resource(resource, references).map_err(|error| error.to_string())?;
+    let live = row
+        .map(|row| row.compared.as_ref())
+        .transpose()
+        .map_err(String::clone)?;
+    if let Resource::Target(target) = resource {
+        check_references(&target.spec, references, ssh_targets)?;
+    }
+    Ok((wanted, live))
+}
+
+fn check_references(
     spec: &TargetSpec,
     references: &References,
     ssh_targets: &HashSet<String>,
-) -> Option<String> {
+) -> Result<(), String> {
     for (kind, name) in references_of(spec) {
         if references.resolve(kind, name).is_none() {
-            return Some(format!("unknown {kind:?} `{name}`"));
+            return Err(format!("unknown {kind:?} `{name}`"));
         }
         if kind == ResourceKind::Target && !ssh_targets.contains(&name.to_lowercase()) {
-            return Some(format!("jump host `{name}` is not an SSH target"));
+            return Err(format!("jump host `{name}` is not an SSH target"));
         }
     }
-    None
+    Ok(())
 }
 
-fn compare_resource(resource: &Resource, references: &References) -> Compared {
-    let mut compared = match resource {
-        Resource::Target(m) => compare_target(&m.spec, Some(references)),
-        Resource::TargetGroup(m) => plain(&m.spec),
-        Resource::Role(m) => plain(&m.spec),
-        Resource::SshClientKey(m) => compare_client_key(&m.spec),
-    };
-    set_name(&mut compared.value, &resource.metadata().name);
-    compared
+/// A target's protocol is the only key of its options. `None` for the other
+/// kinds
+fn protocol(values: &ComparableValues) -> Option<&String> {
+    values.pointer("/spec/options")?.as_object()?.keys().next()
 }
 
-fn plain<S: Serialize>(spec: &S) -> Compared {
-    Compared {
-        value: json!({ "spec": to_value(spec) }),
-        credentials: HashSet::new(),
-        protocol: None,
-    }
-}
-
-fn compare_target(spec: &TargetSpec, references: Option<&References>) -> Compared {
-    let resolve = |kind: ResourceKind, name: &String| {
-        references
-            .and_then(|references| references.resolve(kind, name))
-            .map_or(name.as_str(), |referent| referent.name)
-            .to_owned()
-    };
-    let mut spec = spec.clone();
-    spec.group = spec
-        .group
-        .as_ref()
-        .map(|group| resolve(ResourceKind::TargetGroup, group));
-    let roles: BTreeSet<String> = spec
-        .roles
-        .iter()
-        .map(|role| resolve(ResourceKind::Role, role))
-        .collect();
-    spec.roles = roles.into_iter().collect();
-    spec.references.jump_host = spec
-        .references
-        .jump_host
-        .as_ref()
-        .map(|target| resolve(ResourceKind::Target, target));
-    spec.references.client_key = spec
-        .references
-        .client_key
-        .as_ref()
-        .map(|key| resolve(ResourceKind::SshClientKey, key));
-
-    let options = to_value(&spec.options);
-    let mut value = to_value(&spec);
-    spec.references.put(&mut value);
-    Compared {
-        credentials: credential_paths(&spec.options),
-        protocol: options.as_object().and_then(|o| o.keys().next().cloned()),
-        value: json!({ "spec": value }),
-    }
-}
-
-/// A literal key compares by its public key, so the same key in another
-/// format is no change; a reference compares as written. Null if a literal
-/// isn't a private key.
-fn key_identity(spec: &SshClientKeySpec) -> Value {
-    match &spec.private_key {
-        MaybeSecretRef::Inline(secret) => secret
-            .reveal()
-            .ok()
-            .and_then(|pem| public_key_of_pem(pem.expose_secret()).ok())
-            .map_or(Value::Null, Value::String),
-        other => to_value(other),
-    }
-}
-
-fn compare_client_key(spec: &SshClientKeySpec) -> Compared {
-    Compared {
-        value: json!({ "spec": { "private_key": key_identity(spec), "is_default": spec.is_default } }),
-        credentials: HashSet::from([Path::keys(&["spec", "private_key"])]),
-        protocol: None,
-    }
+fn compare_resource(
+    resource: &Resource,
+    references: &References,
+) -> Result<ComparableValues, EncryptionError> {
+    let compared = match resource {
+        Resource::Target(m) => compare_target(&m.spec, |kind, name| {
+            references
+                .resolve(kind, name)
+                .map_or(name, |referent| referent.name)
+                .to_owned()
+        }),
+        Resource::TargetGroup(m) => m.spec.compared(),
+        Resource::Role(m) => m.spec.compared(),
+        Resource::SshClientKey(m) => m.spec.compared(),
+    }?;
+    Ok(compared.named(&resource.metadata().name))
 }
 
 /// The row that a client key resource renames. It is this provider's row
@@ -645,91 +581,18 @@ fn renamed_client_key<'r, 'a>(
     let Resource::SshClientKey(manifest) = resource else {
         return None;
     };
-    let key = key_identity(&manifest.spec);
-    if key.is_null() {
-        return None;
-    }
+    // A key that can't be decrypted is blocked when it is compared
+    let key = key_identity(&manifest.spec)
+        .ok()
+        .filter(|key| !key.is_null())?;
     rows.iter().find(|row| {
         row.provider == Some(provider)
             && !taken(row.id)
-            && row.compared.value.pointer("/spec/private_key") == Some(&key)
+            && row
+                .compared
+                .as_ref()
+                .is_ok_and(|live| live.pointer("/spec/private_key") == Some(&key))
     })
-}
-
-/// Paths of every credential field, found as the fields that redaction
-/// changes. The plan hides what the API hides.
-fn credential_paths(options: &TargetOptions) -> HashSet<Path> {
-    let mut redacted = options.clone();
-    redacted.redact();
-    changed_paths(options, &redacted).into_iter().collect()
-}
-
-/// Paths from the resource's root at which `altered` differs from `options`,
-/// in key order
-pub(crate) fn changed_paths(options: &TargetOptions, altered: &TargetOptions) -> Vec<Path> {
-    let mut changes = Vec::new();
-    let mut prefix = vec![Segment::Key("spec".into()), Segment::Key("options".into())];
-    diff(
-        &to_value(options),
-        &to_value(altered),
-        &mut prefix,
-        &HashSet::new(),
-        &mut changes,
-    );
-    changes.into_iter().map(|change| change.path).collect()
-}
-
-fn set_name(value: &mut Value, name: &str) {
-    if let Value::Object(object) = value {
-        object.insert("name".into(), Value::String(name.to_owned()));
-    }
-}
-
-fn to_value<T: Serialize>(value: &T) -> Value {
-    // cannot fail for these types
-    serde_json::to_value(value).unwrap_or_default()
-}
-
-fn diff(
-    from: &Value,
-    to: &Value,
-    path: &mut Vec<Segment>,
-    credentials: &HashSet<Path>,
-    out: &mut Vec<FieldChange>,
-) {
-    if from == to {
-        return;
-    }
-    let here = Path(path.clone());
-    if credentials.contains(&here) {
-        out.push(FieldChange {
-            path: here,
-            change: ValueChange::Credential,
-        });
-        return;
-    }
-    if let (Value::Object(a), Value::Object(b)) = (from, to) {
-        let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-        for key in keys {
-            path.push(Segment::Key(key.clone()));
-            diff(
-                a.get(key).unwrap_or(&Value::Null),
-                b.get(key).unwrap_or(&Value::Null),
-                path,
-                credentials,
-                out,
-            );
-            path.pop();
-        }
-        return;
-    }
-    out.push(FieldChange {
-        path: here,
-        change: ValueChange::Value {
-            from: from.clone(),
-            to: to.clone(),
-        },
-    });
 }
 
 fn collision_reason(owner: Option<ProviderId>) -> String {
@@ -849,6 +712,7 @@ impl From<&Change> for PlannedChange {
         Self {
             kind: format!("{:?}", change.kind()),
             name: change.name().to_owned(),
+            id: change.id(),
             action: change.action(),
             fields,
             reason,
@@ -856,23 +720,9 @@ impl From<&Change> for PlannedChange {
     }
 }
 
-impl From<&FieldChange> for PlannedField {
-    fn from(field: &FieldChange) -> Self {
-        let (credential, from, to) = match &field.change {
-            ValueChange::Value { from, to } => (false, Some(from.clone()), Some(to.clone())),
-            ValueChange::Credential => (true, None, None),
-        };
-        Self {
-            path: field.path.to_string(),
-            credential,
-            from,
-            to,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
     use warpgate_common::SshHostKeyKind;
 
     use super::*;
@@ -1158,11 +1008,10 @@ mod tests {
             ]
         );
         assert!(plan.has_errors());
-        assert!(plan.changes.contains(&Change::Collision {
-            kind: ResourceKind::Role,
-            name: "theirs".into(),
-            owner: Some(other),
-        }));
+        assert!(plan.changes.iter().any(|change| matches!(
+            change,
+            Change::Collision { name, owner, .. } if name == "theirs" && *owner == Some(other)
+        )));
     }
 
     #[test]
@@ -1399,12 +1248,12 @@ mod tests {
     #[test]
     fn client_keys_compare_without_showing_the_key() {
         let key = client_key;
-        let (pem, other_pem) = (
-            SshHostKeyKind::Ed25519.generate_pem().unwrap(),
-            SshHostKeyKind::Ed25519.generate_pem().unwrap(),
+        let (openssh_key, other_openssh_key) = (
+            SshHostKeyKind::Ed25519.generate_openssh().unwrap(),
+            SshHostKeyKind::Ed25519.generate_openssh().unwrap(),
         );
         let reference = "secret://vault/kv/keys#deploy";
-        let (literal, referenced) = (key("deploy", &pem), key("ci", reference));
+        let (literal, referenced) = (key("deploy", &openssh_key), key("ci", reference));
         let live = current(&[(&literal, Some(GITOPS)), (&referenced, Some(GITOPS))]);
 
         let unchanged = plan(GITOPS, &[literal, referenced], &live, Prune::Off);
@@ -1413,7 +1262,7 @@ mod tests {
         let changed = plan(
             GITOPS,
             &[
-                key("deploy", &other_pem),
+                key("deploy", &other_openssh_key),
                 key("ci", "secret://vault/kv/keys#ci"),
             ],
             &live,
@@ -1437,11 +1286,16 @@ mod tests {
 
     #[test]
     fn a_client_key_under_a_new_name_renames_its_row() {
-        let pem = SshHostKeyKind::Ed25519.generate_pem().unwrap();
-        let deploy = client_key("deploy", &pem);
+        let openssh_key = SshHostKeyKind::Ed25519.generate_openssh().unwrap();
+        let deploy = client_key("deploy", &openssh_key);
         let live = current(&[(&deploy, Some(GITOPS))]);
 
-        let renamed = plan(GITOPS, &[client_key("deploy-prod", &pem)], &live, Prune::On);
+        let renamed = plan(
+            GITOPS,
+            &[client_key("deploy-prod", &openssh_key)],
+            &live,
+            Prune::On,
+        );
         assert_eq!(summary(&renamed), ["update SshClientKey deploy-prod"]);
         assert_eq!(
             fields(&renamed, "deploy-prod"),
@@ -1451,7 +1305,7 @@ mod tests {
         // `deploy` still claims its row by name, so `copy` can't rename it
         let copied = plan(
             GITOPS,
-            &[client_key("copy", &pem), deploy.clone()],
+            &[client_key("copy", &openssh_key), deploy.clone()],
             &live,
             Prune::Off,
         );
@@ -1463,10 +1317,83 @@ mod tests {
         let by_hand = current(&[(&deploy, None)]);
         let beside = plan(
             GITOPS,
-            &[client_key("deploy-prod", &pem)],
+            &[client_key("deploy-prod", &openssh_key)],
             &by_hand,
             Prune::Off,
         );
         assert_eq!(summary(&beside), ["create SshClientKey deploy-prod"]);
+    }
+
+    #[test]
+    fn a_credential_encrypted_for_another_key_blocks_its_resource() {
+        // Well-formed, encrypted with a key no test environment has
+        let foreign = format!("wgenc:v1:deadbeef:{}", "A".repeat(40));
+        let db = manifest(
+            "Target",
+            "db",
+            json!({"options": {"ssh": {
+                "host": "h",
+                "auth": {"kind": "password", "password": foreign},
+            }}}),
+        );
+        let blocked = plan(
+            GITOPS,
+            &[client_key("deploy", &foreign), db],
+            &Current::default(),
+            Prune::Off,
+        );
+        assert_eq!(
+            summary(&blocked),
+            ["blocked SshClientKey deploy", "blocked Target db"]
+        );
+        let errors = format_errors(&blocked);
+        assert_eq!(
+            errors.matches("encrypted with key deadbeef").count(),
+            2,
+            "{errors}"
+        );
+        assert!(!errors.contains("AAAA"), "{errors}");
+    }
+
+    #[test]
+    fn a_row_with_an_unreadable_credential_blocks_only_its_resource() {
+        let foreign = format!("wgenc:v1:deadbeef:{}", "A".repeat(40));
+        let db = |password: &str| {
+            manifest(
+                "Target",
+                "db",
+                json!({"options": {"ssh": {
+                    "host": "h",
+                    "auth": {"kind": "password", "password": password},
+                }}}),
+            )
+        };
+        let live = current(&[
+            (&db(&foreign), Some(GITOPS)),
+            (&ssh("web", 22, &[]), Some(GITOPS)),
+        ]);
+
+        let blocked = plan(
+            GITOPS,
+            &[db("hunter2"), ssh("web", 2222, &[])],
+            &live,
+            Prune::Off,
+        );
+        assert_eq!(
+            summary(&blocked),
+            ["blocked Target db", "update Target web"]
+        );
+        let errors = format_errors(&blocked);
+        assert!(
+            errors.contains("its stored credential is unreadable"),
+            "{errors}"
+        );
+
+        // A row missing from the files is pruned like any other orphan
+        let pruned = plan(GITOPS, &[ssh("web", 22, &[])], &live, Prune::On);
+        assert_eq!(
+            summary(&pruned),
+            ["delete Target db", "unchanged Target web"]
+        );
     }
 }

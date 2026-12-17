@@ -105,7 +105,7 @@ impl SharedSessionStorage {
     fn was_loaded(&self, id: &str) -> bool {
         self.recently_loaded
             .lock()
-            .map_or(false, |set| set.contains(id))
+            .is_ok_and(|set| set.contains(id))
     }
 
     /// Replaces `session`'s contents with the stored row.
@@ -235,7 +235,7 @@ impl SharedSessionStorage {
 
         transaction.commit().await?;
         if let Some(ended) = ended {
-            ended.settle(&self.db).await;
+            warpgate_core::user_sessions::settle(ended, &self.db).await;
         }
         Ok(())
     }

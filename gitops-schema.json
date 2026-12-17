@@ -63,6 +63,25 @@
       },
       "type": "object"
     },
+    "KubernetesImpersonation": {
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Client-supplied impersonation headers are dropped",
+          "type": "string"
+        },
+        {
+          "const": "allow_all",
+          "description": "Client-supplied impersonation headers are forwarded as-is",
+          "type": "string"
+        },
+        {
+          "const": "warpgate_username",
+          "description": "`Impersonate-User` is set to the Warpgate username; client-supplied\nimpersonation headers are dropped",
+          "type": "string"
+        }
+      ]
+    },
     "KubernetesTargetAuth": {
       "oneOf": [
         {
@@ -397,6 +416,25 @@
       ],
       "type": "object"
     },
+    "SshCryptoLevel": {
+      "oneOf": [
+        {
+          "const": "allow_legacy",
+          "description": "Adds SHA-1 key exchanges and MACs, CBC ciphers, 3DES, DSA and RSA-SHA1",
+          "type": "string"
+        },
+        {
+          "const": "modern",
+          "description": "Current secure algorithms",
+          "type": "string"
+        },
+        {
+          "const": "post_quantum_only",
+          "description": "Only post-quantum hybrid key exchanges",
+          "type": "string"
+        }
+      ]
+    },
     "SshTargetCertificateAuth": {
       "properties": {
         "backend": {
@@ -512,6 +550,7 @@
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
+            "crypto_level": "normal",
             "mode": "preferred",
             "verify": true
           }
@@ -538,9 +577,14 @@
           "default": "",
           "type": "string"
         },
+        "impersonation": {
+          "$ref": "#/$defs/KubernetesImpersonation",
+          "default": "off"
+        },
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
+            "crypto_level": "normal",
             "mode": "preferred",
             "verify": true
           }
@@ -579,6 +623,7 @@
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
+            "crypto_level": "normal",
             "mode": "preferred",
             "verify": true
           }
@@ -720,6 +765,7 @@
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
+            "crypto_level": "normal",
             "mode": "preferred",
             "verify": true
           }
@@ -745,6 +791,17 @@
           "$ref": "#/$defs/RdpTargetCompression",
           "default": "remotefx"
         },
+        "crypto_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsCryptoLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "domain": {
           "default": null,
           "type": [
@@ -763,7 +820,7 @@
         },
         "kdc_url": {
           "default": null,
-          "description": "Kerberos KDC for network-level authentication: `tcp://dc:88`, `udp://dc:88`\nor a KDC proxy `https://` URL. When set, CredSSP negotiates Kerberos (falling\nback to NTLM), which accounts barred from NTLM (Protected Users) require.\nThe target host must then be a name matching its `TERMSRV/` SPN, not an IP.",
+          "description": "Kerberos KDC for network-level authentication: `tcp://dc:88`, `udp://dc:88`\nor a KDC proxy `https://` URL. When set, CredSSP negotiates Kerberos (falling\nback to NTLM), which accounts barred from NTLM (Protected Users) require.\nThe target host must then be a name matching its `TERMSRV/` SPN, not an IP.\nA post-quantum only crypto level refuses every KDC except an `https://` proxy.",
           "maxLength": 2048,
           "pattern": "^$|^(tcp|udp|https?)://.+",
           "type": [
@@ -799,6 +856,8 @@
       "properties": {
         "allow_insecure_algos": {
           "default": false,
+          "deprecated": true,
+          "description": "Deprecated, to be removed in v0.32: use `crypto_level`. Ignored when\n`crypto_level` is set.",
           "type": "boolean"
         },
         "auth": {
@@ -807,6 +866,17 @@
             "key_id": null,
             "kind": "publickey"
           }
+        },
+        "crypto_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshCryptoLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "host": {
           "type": "string"
@@ -948,6 +1018,10 @@
     },
     "Tls": {
       "properties": {
+        "crypto_level": {
+          "$ref": "#/$defs/TlsCryptoLevel",
+          "default": "normal"
+        },
         "mode": {
           "$ref": "#/$defs/TlsMode",
           "default": "preferred"
@@ -959,6 +1033,13 @@
       },
       "type": "object",
       "unevaluatedProperties": false
+    },
+    "TlsCryptoLevel": {
+      "enum": [
+        "normal",
+        "post_quantum_only"
+      ],
+      "type": "string"
     },
     "TlsMode": {
       "enum": [

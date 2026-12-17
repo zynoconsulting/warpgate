@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.30.4-126-ga6e0f367-modified"
+    "version": "v0.31.1-20-g2ad9d52f0-modified"
   },
   "servers": [
     {
@@ -235,9 +235,6 @@
         },
         "security": [
           {
-            "TokenSecurityScheme": []
-          },
-          {
             "CookieSecurityScheme": []
           },
           {
@@ -437,7 +434,7 @@
       }
     },
     "/sso/logout": {
-      "get": {
+      "post": {
         "responses": {
           "200": {
             "description": "",
@@ -1605,7 +1602,11 @@
           "tickets_delete",
           "config_edit",
           "admin_roles_manage",
-          "ticket_requests_manage"
+          "ticket_requests_manage",
+          "gitops_manage",
+          "ssh_keys_create",
+          "ssh_keys_edit",
+          "ssh_keys_delete"
         ],
         "properties": {
           "targets_create": {
@@ -1663,6 +1664,18 @@
             "type": "boolean"
           },
           "ticket_requests_manage": {
+            "type": "boolean"
+          },
+          "gitops_manage": {
+            "type": "boolean"
+          },
+          "ssh_keys_create": {
+            "type": "boolean"
+          },
+          "ssh_keys_edit": {
+            "type": "boolean"
+          },
+          "ssh_keys_delete": {
             "type": "boolean"
           }
         }
@@ -1909,9 +1922,7 @@
           "id",
           "label",
           "created",
-          "expiry",
-          "user_api",
-          "admin_api"
+          "expiry"
         ],
         "properties": {
           "id": {
@@ -1928,12 +1939,6 @@
           "expiry": {
             "type": "string",
             "format": "date-time"
-          },
-          "user_api": {
-            "type": "boolean"
-          },
-          "admin_api": {
-            "type": "boolean"
           }
         }
       },
@@ -2012,8 +2017,7 @@
         "type": "object",
         "title": "ExistingSsoCredential",
         "required": [
-          "id",
-          "email"
+          "id"
         ],
         "properties": {
           "id": {
@@ -2024,6 +2028,9 @@
             "type": "string"
           },
           "email": {
+            "type": "string"
+          },
+          "subject": {
             "type": "string"
           }
         }
@@ -2349,14 +2356,6 @@
           "expiry": {
             "type": "string",
             "format": "date-time"
-          },
-          "user_api": {
-            "type": "boolean",
-            "default": true
-          },
-          "admin_api": {
-            "type": "boolean",
-            "default": true
           }
         }
       },
@@ -2578,6 +2577,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SsoProviderKind"
+          },
+          "supports_subject_matching": {
+            "type": "boolean"
           }
         }
       },

@@ -1,38 +1,37 @@
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use poem::session::{Session, SessionStatus};
 use poem::web::{Data, FromRequest};
 use poem::{Endpoint, Middleware, Request};
 use serde::Deserialize;
-use tokio::sync::Mutex;
 use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::{Secret, TargetId, UserId};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_ip;
-use warpgate_common_http::{SessionAuthorization, authorization_token};
+use warpgate_common_http::{
+    SessionAuthorization, WARPGATE_AUTH_SCHEME, X_WARPGATE_TICKET, authorization_token,
+};
 use warpgate_core::authorize_and_spend_ticket;
 use warpgate_db_entities::Ticket;
 
 use crate::common::{SessionExt, SessionRotation};
-use crate::session::SessionStore;
 
 /// Request-data marker for a header-borne ticket: the request runs on a
 /// detached session that is never stored, so the user session registered for
 /// it is kept alive by the node's `SessionStore` entry rather than by a
 /// stored cookie.
 #[derive(Clone, Copy)]
-pub(crate) struct TemporaryTicketSession;
+pub struct TemporaryTicketSession;
 
 /// What consecutive header-ticket requests are recognised by. The database id
 /// distinguishes separate tickets issued to the same user for the same target
 /// without keeping the secret around to key on.
-pub(crate) type TicketSessionKey = (UserId, TargetId, Option<Uuid>);
+pub type TicketSessionKey = (UserId, TargetId, Option<Uuid>);
 
 /// The ticket identity of a request that carries a header-borne ticket, or
 /// `None` for anything cookie-backed.
-pub(crate) fn ticket_session_key(req: &Request, session: &Session) -> Option<TicketSessionKey> {
+pub fn ticket_session_key(req: &Request, session: &Session) -> Option<TicketSessionKey> {
     req.data::<TemporaryTicketSession>()?;
     match session.get_auth()? {
         SessionAuthorization::Ticket {
@@ -75,18 +74,20 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
     type Output = E::Output;
 
     async fn call(&self, mut req: Request) -> poem::Result<Self::Output> {
-        let mut session_is_temporary = false;
         let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
             .await?
             .clone();
 
         let params: QueryParams = req.params()?;
-        let mut ticket_value = params.ticket;
-
-        if let Some(token_value) = authorization_token(&req, "Warpgate") {
-            ticket_value = Some(token_value.to_string());
-            session_is_temporary = true;
-        }
+        let header_ticket = authorization_token(&req, WARPGATE_AUTH_SCHEME)
+            .or_else(|| {
+                req.headers()
+                    .get(&X_WARPGATE_TICKET)
+                    .and_then(|value| value.to_str().ok())
+            })
+            .map(str::to_owned);
+        let session_is_temporary = header_ticket.is_some();
+        let ticket_value = header_ticket.or(params.ticket);
 
         if session_is_temporary {
             // ticket/token requests get a fake temp session
@@ -123,38 +124,10 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                     &ticket_secret,
                     client_ip,
                     crate::common::PROTOCOL_NAME,
+                    &ctx.services().post_quantum_policy().await?,
                 )
                 .await?
                 {
-                    // A cookie-backed session may already have a stream
-                    // running (or a watcher registered) under whatever grant
-                    // authorized it before — a different ticket, or none.
-                    // Detaching the node-local session-store entry fires its
-                    // close_sender, ending anything still served through it
-                    // here, and drops this node's handle so the next request
-                    // re-adopts fresh state with no leftover watcher; merely
-                    // dropping the watcher would leave an already-open stream
-                    // immune to the old grant's later revocation. Skipped for
-                    // a header-borne ticket: those are keyed by ticket id
-                    // (`ticket_session_key`), so a different ticket is a
-                    // different session, not a reused one, and never sees
-                    // this issue.
-                    //
-                    // Also skipped when the session had no authorization at
-                    // all yet — a half-finished login (a row already
-                    // registered, e.g. by a login attempt in progress, but
-                    // never attributed) has nothing running under a stale
-                    // grant to protect against, so detaching would only cost
-                    // a needless round trip through the store (the re-adopt
-                    // below accepts an unattributed row regardless).
-                    if !session_is_temporary
-                        && session.get_auth().is_some()
-                        && let Ok(session_store) =
-                            Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(&req).await
-                    {
-                        session_store.lock().await.remove_session(&session);
-                    }
-
                     session.set_auth(SessionAuthorization::Ticket {
                         user_id: authorization.user_info().id,
                         username: authorization.user_info().username.clone(),

@@ -8,9 +8,7 @@ use super::common::get_user;
 
 #[allow(clippy::unused_async)]
 async fn authenticated_context(req: &Request, _key: ApiKey) -> Option<AuthenticatedRequestContext> {
-    req.data::<AuthenticatedRequestContext>()
-        .filter(|ctx| ctx.auth.allows_user_api())
-        .cloned()
+    req.data::<AuthenticatedRequestContext>().cloned()
 }
 
 #[derive(SecurityScheme)]

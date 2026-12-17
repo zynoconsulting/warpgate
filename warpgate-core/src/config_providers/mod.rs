@@ -9,8 +9,9 @@ mod sso_user;
 
 pub use db::DatabaseConfigProvider;
 use enum_dispatch::enum_dispatch;
-use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Select};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Select,
+};
 pub use sso_user::resolve_and_map_sso_user;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -21,19 +22,14 @@ use warpgate_common::auth::{
 };
 use warpgate_common::helpers::hash::hash_secret;
 use warpgate_common::{
-    ApiTokenPermissions, Protocol, Secret, SpecificTarget, Target, TargetOptions,
+    FromTargetOptions, PostQuantumPolicy, Protocol, Secret, SpecificTarget, Target, TargetOptions,
     TargetOptionsVariant, User, WarpgateError,
 };
 use warpgate_db_entities as e;
 use warpgate_sso::SsoProviderConfig;
 
+use crate::Services;
 use crate::login_protection::LoginProtectionService;
-
-pub struct ValidatedApiToken {
-    pub id: Uuid,
-    pub user: User,
-    pub permissions: ApiTokenPermissions,
-}
 
 #[enum_dispatch]
 pub enum ConfigProviderEnum {
@@ -59,6 +55,13 @@ pub trait ConfigProvider {
         username: &str,
         client_credential: &AuthCredential,
     ) -> Result<Option<StoredCredential>, WarpgateError>;
+
+    async fn validate_public_key_offer(
+        &self,
+        username: &str,
+        kind: &russh::keys::Algorithm,
+        public_key_bytes: &[u8],
+    ) -> Result<bool, WarpgateError>;
 
     async fn username_for_sso_credential(
         &self,
@@ -104,7 +107,6 @@ pub trait ConfigProvider {
 
     async fn update_public_key_last_used(
         &self,
-        username: &str,
         credential: Option<AuthCredential>,
     ) -> Result<(), WarpgateError>;
 
@@ -112,6 +114,11 @@ pub trait ConfigProvider {
         &self,
         token: &str,
     ) -> Result<Option<ValidatedApiToken>, WarpgateError>;
+}
+
+pub struct ValidatedApiToken {
+    pub id: Uuid,
+    pub user: User,
 }
 
 /// Proof that a user authenticated for a given protocol, and so may be handed to
@@ -170,6 +177,18 @@ impl std::ops::Deref for AuthorizedIdentity {
     }
 }
 
+/// Converts a stored target into the target that a session connects to.
+/// Every target that reaches a protocol client must pass through here,
+/// because this applies the post-quantum policy
+pub fn connectable_target(
+    model: e::Target::Model,
+    policy: &PostQuantumPolicy,
+) -> Result<Target, WarpgateError> {
+    let mut target = Target::try_from(model)?;
+    target.options = target.options.for_connection(policy);
+    Ok(target)
+}
+
 /// Proof that a user is authorized for a specific target (but not necessarily allowed to connect yet pending approval, see [ApprovedTarget]).
 pub struct TargetAuthorization<O = TargetOptions> {
     user_info: AuthStateUserInfo,
@@ -179,32 +198,18 @@ pub struct TargetAuthorization<O = TargetOptions> {
 }
 
 impl TargetAuthorization {
-    #[cfg(test)]
-    pub(crate) fn for_test(
+    pub fn new(
         user_info: AuthStateUserInfo,
         target: Target,
         protocol: Protocol,
+        ticket_id: Option<Uuid>,
     ) -> Self {
         Self {
             user_info,
-            target: SpecificTarget::any(target),
+            target: SpecificTarget::new(target),
             protocol,
-            ticket_id: None,
+            ticket_id,
         }
-    }
-
-    pub fn for_ticket_session(
-        user_info: AuthStateUserInfo,
-        target: Target,
-        ticket_id: Uuid,
-        protocol: Protocol,
-    ) -> Result<Self, WarpgateError> {
-        Ok(Self {
-            user_info,
-            target: SpecificTarget::any(target),
-            protocol,
-            ticket_id: Some(ticket_id),
-        })
     }
 
     pub fn narrow<O: TargetOptionsVariant>(self) -> Result<TargetAuthorization<O>, WarpgateError> {
@@ -231,7 +236,7 @@ impl<O> TargetAuthorization<O> {
         &self.target
     }
 
-    pub fn specific_target(&self) -> &SpecificTarget<O> {
+    pub const fn specific_target(&self) -> &SpecificTarget<O> {
         &self.target
     }
 
@@ -247,18 +252,6 @@ impl<O> TargetAuthorization<O> {
     /// The ticket this authorization came from, if any.
     pub const fn ticket_id(&self) -> Option<Uuid> {
         self.ticket_id
-    }
-
-    /// The liveness grant backing this authorization, if any. `None` for a
-    /// role-based authorization: nothing revokes those mid-session today, so
-    /// there is nothing for [`crate::access_watch`] to watch.
-    pub fn access_grant(&self) -> Option<crate::access_watch::AccessGrant> {
-        self.ticket_id
-            .map(|ticket_id| crate::access_watch::AccessGrant::Ticket {
-                ticket_id,
-                user_id: self.user_info.id,
-                target_id: self.target.id,
-            })
     }
 }
 
@@ -292,6 +285,17 @@ impl<O> ApprovedTarget<O> {
     }
 }
 
+impl<O: FromTargetOptions> ApprovedTarget<O> {
+    /// See [`TargetOptions::for_connection`]
+    pub(crate) fn for_connection(
+        mut self,
+        policy: &PostQuantumPolicy,
+    ) -> Result<Self, WarpgateError> {
+        self.0.target = self.0.target.for_connection(policy)?;
+        Ok(self)
+    }
+}
+
 impl<O> Deref for ApprovedTarget<O> {
     type Target = TargetAuthorization<O>;
 
@@ -313,11 +317,8 @@ pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
     Ok(config_provider
         .authorize_target_by_id(identity.user_info.id, target.id)
         .await?
-        .then(|| TargetAuthorization {
-            user_info: identity.user_info.clone(),
-            target: SpecificTarget::any(target),
-            protocol: identity.protocol,
-            ticket_id: None,
+        .then(|| {
+            TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
         }))
 }
 
@@ -335,63 +336,54 @@ pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
     }
 }
 
-/// The eligibility constraints for a self-service ticket to act as a
-/// server-side authorization grant: bound to this user and target, and not
-/// expired. Deliberately silent on `uses_left` — a granting caller and a
-/// re-checking caller apply that differently, so it lives in each of their
-/// own queries instead of here (see [`grant_active_self_service_ticket`] and
-/// [`has_active_self_service_ticket`]).
-fn active_self_service_ticket_base_query(
-    query: Select<e::Ticket::Entity>,
-    user_id: UserId,
-    target_id: TargetId,
-) -> Select<e::Ticket::Entity> {
-    let now = OffsetDateTime::now_utc();
-    query
+fn active_approved_tickets(user_id: UserId, target_id: TargetId) -> Select<e::Ticket::Entity> {
+    e::Ticket::Entity::find()
         .filter(e::Ticket::Column::UserId.eq(user_id))
         .filter(e::Ticket::Column::TargetId.eq(target_id))
-        .filter(e::Ticket::Column::SelfService.eq(true))
+        .filter(e::Ticket::Column::Origin.eq(e::Ticket::TicketOrigin::AdminApproved))
         .filter(
-            Expr::col(e::Ticket::Column::Expiry)
-                .is_null()
-                .or(Expr::col(e::Ticket::Column::Expiry).gt(now)),
+            Condition::any()
+                .add(e::Ticket::Column::Expiry.is_null())
+                .add(e::Ticket::Column::Expiry.gt(OffsetDateTime::now_utc())),
         )
 }
 
-/// Grant target access through an activated self-service ticket for this user
-/// and target, spending a bounded ticket's use if that's the only eligible
-/// kind. Returns the granting ticket's id, or `None` if none is eligible.
-///
-/// An unlimited-use (`uses_left` `NULL`) ticket is preferred and left
-/// untouched: a Kubernetes client's one logical operation fans out into many
-/// requests, but only the correlated session's opening request reaches this
-/// path (see [`has_active_self_service_ticket`] for the per-request re-check,
-/// which must not spend again), so a bounded ticket is only ever charged once
-/// per session — the same cost as ticket-secret authentication.
-///
-/// Two sessions can race for a bounded ticket's last use; the loser's spend
-/// fails with `InvalidTicket` and falls through to the next candidate rather
-/// than denying access outright when another eligible ticket exists.
-async fn grant_active_self_service_ticket(
-    db: &DatabaseConnection,
-    user_id: UserId,
-    target_id: TargetId,
-) -> Result<Option<Uuid>, WarpgateError> {
-    let candidates =
-        active_self_service_ticket_base_query(e::Ticket::Entity::find(), user_id, target_id)
-            .all(db)
-            .await?;
-
-    if let Some(ticket) = candidates.iter().find(|ticket| ticket.uses_left.is_none()) {
-        return Ok(Some(ticket.id));
+/// After account authentication, prefer standing access, then an activated,
+/// manually approved ticket. Autoapproved tickets require standing role access
+/// upstream and therefore must not supply this fallback.
+pub async fn authorize_with_active_ticket(
+    services: &Services,
+    identity: &AuthorizedIdentity,
+    target: Target,
+) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    if target.options.protocol() != identity.protocol() {
+        return Ok(None);
+    }
+    let role_grant =
+        authorize_for_target(services.config_provider.as_ref(), identity, target.clone()).await?;
+    if role_grant.is_some() {
+        return Ok(role_grant);
     }
 
-    for ticket in candidates
+    let tickets = active_approved_tickets(identity.user_info().id, target.id)
+        .order_by_desc(e::Ticket::Column::Created)
+        .order_by_asc(e::Ticket::Column::Id)
+        .all(&services.db)
+        .await?;
+    let unlimited = tickets.iter().filter(|ticket| ticket.uses_left.is_none());
+    let bounded = tickets
         .iter()
-        .filter(|ticket| ticket.uses_left.is_some_and(|left| left > 0))
-    {
-        match e::Ticket::spend_use(db, ticket.id).await {
-            Ok(()) => return Ok(Some(ticket.id)),
+        .filter(|ticket| ticket.uses_left.is_some_and(|left| left > 0));
+    for ticket in unlimited.chain(bounded) {
+        match e::Ticket::spend_use(&services.db, ticket.id).await {
+            Ok(()) => {
+                return Ok(Some(TargetAuthorization::new(
+                    identity.user_info().clone(),
+                    target,
+                    identity.protocol(),
+                    Some(ticket.id),
+                )));
+            }
             Err(WarpgateError::InvalidTicket(_)) => continue,
             Err(error) => return Err(error),
         }
@@ -400,55 +392,39 @@ async fn grant_active_self_service_ticket(
     Ok(None)
 }
 
-/// Authorize a previously authenticated identity through an activated
-/// self-service ticket for the same user and target.
-///
-/// This is distinct from ticket-secret authentication: this function does not
-/// itself verify that `identity`'s caller was fully authenticated — it takes
-/// that on faith from `AuthorizedIdentity` and only ever supplies the
-/// temporary target grant on top of it. The ordering guarantee comes from its
-/// single caller, `authorize_kubernetes_target` in
-/// `warpgate-protocol-kubernetes`, which runs the full identity check
-/// (transport credential and, where configured, credential policy / MFA)
-/// before constructing the `identity` it passes in here.
-pub async fn authorize_active_self_service_ticket(
-    db: &DatabaseConnection,
-    identity: AuthorizedIdentity,
-    target: Target,
-) -> Result<Option<TargetAuthorization>, WarpgateError> {
-    let ticket_id =
-        grant_active_self_service_ticket(db, identity.user_info().id, target.id).await?;
-
-    Ok(ticket_id.map(|ticket_id| TargetAuthorization {
-        user_info: identity.user_info().clone(),
-        target: SpecificTarget::any(target),
-        protocol: identity.protocol(),
-        ticket_id: Some(ticket_id),
-    }))
-}
-
-/// Re-check a server-side self-service grant so revocation and expiry apply to
-/// every request in a correlated Kubernetes session. Takes the specific
-/// `ticket_id` the session was granted through — not just any self-service
-/// ticket matching `user_id`/`target_id` — so a used-up (or expired, or
-/// revoked) *sibling* ticket for the same user/target can't paper over the
-/// granting ticket having been revoked. Deliberately ignores `uses_left` on
-/// that specific ticket: the session's one use was already spent (or was
-/// never needed, for an unlimited ticket) when the grant was made, and
-/// re-checking must not spend again on each of a `kubectl` command's fan-out
-/// of requests.
-pub async fn has_active_self_service_ticket(
+/// Check the original grant without charging another use or switching tickets.
+pub async fn active_ticket_matches(
     db: &DatabaseConnection,
     ticket_id: Uuid,
     user_id: UserId,
     target_id: TargetId,
 ) -> Result<bool, WarpgateError> {
-    let ticket =
-        active_self_service_ticket_base_query(e::Ticket::Entity::find(), user_id, target_id)
-            .filter(e::Ticket::Column::Id.eq(ticket_id))
-            .one(db)
-            .await?;
+    let ticket = active_approved_tickets(user_id, target_id)
+        .filter(e::Ticket::Column::Id.eq(ticket_id))
+        .one(db)
+        .await?;
     Ok(ticket.is_some())
+}
+
+/// Recreate the authorization for a session that has already spent its use.
+pub async fn resume_active_ticket(
+    db: &DatabaseConnection,
+    identity: &AuthorizedIdentity,
+    target: Target,
+    ticket_id: Uuid,
+) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    if target.options.protocol() != identity.protocol()
+        || !active_ticket_matches(db, ticket_id, identity.user_info().id, target.id).await?
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(TargetAuthorization::new(
+        identity.user_info().clone(),
+        target,
+        identity.protocol(),
+        Some(ticket_id),
+    )))
 }
 
 pub async fn authorize_and_spend_ticket(
@@ -457,8 +433,9 @@ pub async fn authorize_and_spend_ticket(
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
+    policy: &PostQuantumPolicy,
 ) -> Result<Option<TargetAuthorization>, WarpgateError> {
-    match validate_ticket(db, login_protection, secret, remote_ip, protocol).await? {
+    match validate_ticket(db, login_protection, secret, remote_ip, protocol, policy).await? {
         Some(ticket) => ticket.spend(db).await,
         None => Ok(None),
     }
@@ -473,11 +450,11 @@ pub struct ValidatedTicket {
 }
 
 impl ValidatedTicket {
-    pub fn id(&self) -> Uuid {
+    pub const fn id(&self) -> Uuid {
         self.id
     }
 
-    pub fn user_info(&self) -> &AuthStateUserInfo {
+    pub const fn user_info(&self) -> &AuthStateUserInfo {
         self.authorization.user_info()
     }
 
@@ -512,6 +489,7 @@ pub async fn validate_ticket(
     secret: &Secret<String>,
     remote_ip: Option<IpAddr>,
     protocol: Protocol,
+    policy: &PostQuantumPolicy,
 ) -> Result<Option<ValidatedTicket>, WarpgateError> {
     // Spending a ticket is a login, so a blocked IP can't do it either. Checked ahead of the
     // lookup so a blocked caller can't use this as a ticket-existence oracle.
@@ -559,7 +537,7 @@ pub async fn validate_ticket(
             return Ok(None);
         };
 
-        let target = Target::try_from(ticket_target)?;
+        let target = connectable_target(ticket_target, policy)?;
 
         if target.options.protocol() != protocol {
             warn!(
@@ -571,16 +549,26 @@ pub async fn validate_ticket(
             return Ok(None);
         }
 
-        // A ticket binds user↔target directly, so it mints the proof without a
-        // role check — that's what makes it a ticket.
+        // A ticket binds user↔target directly and mints the proof without a
+        // role check, unless role access was the only reason it was issued.
+        if ticket.origin == e::Ticket::TicketOrigin::RoleAccess
+            && !db::has_role_access(db, user.id, target.id).await?
+        {
+            warn!(
+                "Ticket {} needs role access to its target, which its user no longer has",
+                &ticket.id
+            );
+            return Ok(None);
+        }
+
         Ok(Some(ValidatedTicket {
             id: ticket.id,
-            authorization: TargetAuthorization {
-                user_info: (&user).into(),
-                target: SpecificTarget::any(target),
+            authorization: TargetAuthorization::new(
+                (&user).into(),
+                target,
                 protocol,
-                ticket_id: Some(ticket.id),
-            },
+                Some(ticket.id),
+            ),
         }))
     } else {
         warn!("Ticket not found");
@@ -626,26 +614,33 @@ mod tests {
             username: "alice".into(),
         };
 
-        let narrowed = TargetAuthorization::for_test(user.clone(), http_target(), Protocol::Http)
+        let narrowed = TargetAuthorization::new(user.clone(), http_target(), Protocol::Http, None)
             .narrow::<TargetHTTPOptions>();
         assert!(narrowed.is_ok_and(|a| a.options().url == "http://target"));
 
-        let wrong_kind = TargetAuthorization::for_test(user.clone(), http_target(), Protocol::Http)
-            .narrow::<TargetSSHOptions>();
+        let wrong_kind =
+            TargetAuthorization::new(user.clone(), http_target(), Protocol::Http, None)
+                .narrow::<TargetSSHOptions>();
         assert!(wrong_kind.is_err());
 
-        let wrong_protocol = TargetAuthorization::for_test(user, http_target(), Protocol::Ssh)
+        let wrong_protocol = TargetAuthorization::new(user, http_target(), Protocol::Ssh, None)
             .narrow::<TargetHTTPOptions>();
         assert!(wrong_protocol.is_err());
     }
 
-    /// A migrated database holding one user and one HTTP target, so every
-    /// ticket test starts from the same base and differs only in the tickets
-    /// it inserts on top.
+    /// A migrated database holding one user, one HTTP target and one ticket for
+    /// it, so the ticket tests differ only in what they set up differently.
     #[cfg(feature = "sqlite")]
-    async fn db_fixture(
+    async fn ticket_fixture(
         require_approval: bool,
-    ) -> (DatabaseConnection, LoginProtectionService, Target, UserId) {
+        uses_left: Option<i16>,
+    ) -> (
+        DatabaseConnection,
+        LoginProtectionService,
+        Target,
+        Uuid,
+        Secret<String>,
+    ) {
         use sea_orm::ActiveValue::Set;
         use sea_orm::{ActiveModelTrait, Database};
         use warpgate_db_entities::Parameters::{
@@ -691,81 +686,77 @@ mod tests {
         .insert(&db)
         .await
         .unwrap();
-
-        (db, login_protection, target, user_id)
-    }
-
-    /// Inserts a ticket row for `user_id`/`target_id` with a fresh secret and
-    /// id, returning both. Shared by the ticket-secret and self-service-grant
-    /// tests so each only has to spell out what makes its ticket distinctive.
-    #[cfg(feature = "sqlite")]
-    async fn insert_ticket(
-        db: &DatabaseConnection,
-        user_id: UserId,
-        target_id: TargetId,
-        self_service: bool,
-        uses_left: Option<i16>,
-        expiry: Option<OffsetDateTime>,
-    ) -> (Uuid, Secret<String>) {
-        use sea_orm::ActiveModelTrait;
-        use sea_orm::ActiveValue::Set;
-
         let ticket_id = Uuid::new_v4();
-        let secret = format!("t1cket-{ticket_id}");
         e::Ticket::ActiveModel {
             id: Set(ticket_id),
-            secret_hash: Set(hash_secret(&secret)),
+            secret_hash: Set(hash_secret("t1cket")),
             user_id: Set(user_id),
             description: Set(String::new()),
-            target_id: Set(target_id),
+            target_id: Set(target.id),
             uses_left: Set(uses_left),
-            self_service: Set(self_service),
-            expiry: Set(expiry),
+            origin: Set(e::Ticket::TicketOrigin::AdminIssued),
+            expiry: Set(None),
             created: Set(OffsetDateTime::now_utc()),
         }
-        .insert(db)
+        .insert(&db)
         .await
         .unwrap();
-        (ticket_id, Secret::new(secret))
+
+        (
+            db,
+            login_protection,
+            target,
+            ticket_id,
+            Secret::new("t1cket".to_string()),
+        )
     }
 
-    /// A migrated database holding one user, one HTTP target and one
-    /// ticket-secret (non-self-service) ticket for it, so the ticket-secret
-    /// tests differ only in what they set up differently.
     #[cfg(feature = "sqlite")]
-    async fn ticket_fixture(
-        require_approval: bool,
-        uses_left: Option<i16>,
-    ) -> (
-        DatabaseConnection,
-        LoginProtectionService,
-        Target,
-        Uuid,
-        Secret<String>,
-    ) {
-        let (db, login_protection, target, user_id) = db_fixture(require_approval).await;
-        let (ticket_id, secret) =
-            insert_ticket(&db, user_id, target.id, false, uses_left, None).await;
-        (db, login_protection, target, ticket_id, secret)
-    }
+    #[tokio::test]
+    async fn only_the_original_manually_approved_ticket_can_resume_account_access() {
+        use sea_orm::{ActiveModelTrait, Set};
 
-    /// Convenience wrapper around [`authorize_active_self_service_ticket`]
-    /// building the [`AuthorizedIdentity`] it requires from a bare user id, as
-    /// every self-service-grant test does.
-    #[cfg(feature = "sqlite")]
-    async fn grant_for_user(
-        db: &DatabaseConnection,
-        user_id: UserId,
-        target: Target,
-    ) -> Result<Option<TargetAuthorization>, WarpgateError> {
+        let (db, _, target, ticket_id, _) = ticket_fixture(false, Some(0)).await;
+        let ticket = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
         let identity = AuthorizedIdentity::for_authenticated_session(
             AuthStateUserInfo {
-                id: user_id,
+                id: ticket.user_id,
                 username: "alice".into(),
             },
-            Protocol::Kubernetes,
+            Protocol::Http,
         );
-        authorize_active_self_service_ticket(db, identity, target).await
+        for (origin, allowed) in [
+            (e::Ticket::TicketOrigin::AdminIssued, false),
+            (e::Ticket::TicketOrigin::RoleAccess, false),
+            (e::Ticket::TicketOrigin::AdminApproved, true),
+        ] {
+            let updated = e::Ticket::ActiveModel {
+                id: Set(ticket_id),
+                origin: Set(origin),
+                ..Default::default()
+            };
+            updated.update(&db).await.unwrap();
+            let resumed = resume_active_ticket(&db, &identity, target.clone(), ticket_id)
+                .await
+                .unwrap();
+            assert_eq!(resumed.is_some(), allowed);
+            assert_eq!(
+                active_ticket_matches(&db, Uuid::new_v4(), identity.user_info().id, target.id)
+                    .await
+                    .unwrap(),
+                false
+            );
+        }
+        let ticket = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.uses_left, Some(0));
     }
 
     /// A ticket's spend is atomic with its authorization, gated target or not:
@@ -778,19 +769,32 @@ mod tests {
         let (db, login_protection, _target, _ticket_id, secret) =
             ticket_fixture(true, Some(0)).await;
 
-        let authorization =
-            authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
-                .await
-                .unwrap();
+        let authorization = authorize_and_spend_ticket(
+            &db,
+            &login_protection,
+            &secret,
+            None,
+            Protocol::Http,
+            &PostQuantumPolicy::default(),
+        )
+        .await
+        .unwrap();
         assert!(authorization.is_none());
 
         let (db, login_protection, _target, ticket_id, secret) =
             ticket_fixture(true, Some(1)).await;
         assert!(
-            authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
-                .await
-                .unwrap()
-                .is_some()
+            authorize_and_spend_ticket(
+                &db,
+                &login_protection,
+                &secret,
+                None,
+                Protocol::Http,
+                &PostQuantumPolicy::default()
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert_eq!(
             e::Ticket::Entity::find_by_id(ticket_id)
@@ -811,14 +815,28 @@ mod tests {
         let (db, login_protection, target, ticket_id, secret) =
             ticket_fixture(false, Some(1)).await;
 
-        let first = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
-            .await
-            .unwrap()
-            .unwrap();
-        let second = validate_ticket(&db, &login_protection, &secret, None, Protocol::Http)
-            .await
-            .unwrap()
-            .unwrap();
+        let first = validate_ticket(
+            &db,
+            &login_protection,
+            &secret,
+            None,
+            Protocol::Http,
+            &PostQuantumPolicy::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let second = validate_ticket(
+            &db,
+            &login_protection,
+            &secret,
+            None,
+            Protocol::Http,
+            &PostQuantumPolicy::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let (first, second) = tokio::join!(first.spend(&db), second.spend(&db));
         let authorizations: Vec<_> = [first.unwrap(), second.unwrap()]
             .into_iter()
@@ -834,10 +852,16 @@ mod tests {
                     && authorization.ticket_id() == Some(ticket_id))
         );
 
-        let second =
-            authorize_and_spend_ticket(&db, &login_protection, &secret, None, Protocol::Http)
-                .await
-                .unwrap();
+        let second = authorize_and_spend_ticket(
+            &db,
+            &login_protection,
+            &secret,
+            None,
+            Protocol::Http,
+            &PostQuantumPolicy::default(),
+        )
+        .await
+        .unwrap();
         assert!(second.is_none());
 
         assert_eq!(
@@ -851,241 +875,83 @@ mod tests {
         );
     }
 
-    /// An unlimited-use self-service ticket grants JIT access repeatedly
-    /// without ever touching `uses_left` — it stays usable for the rest of
-    /// its window, unlike a ticket-secret spend.
+    /// An auto-approved ticket works only while an active role assignment
+    /// grants its user the target.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn unlimited_grant_leaves_uses_left_untouched() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (ticket_id, _secret) = insert_ticket(&db, user_id, target.id, true, None, None).await;
+    async fn a_role_bound_ticket_is_refused_without_role_access() {
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::sea_query::Expr;
+        use warpgate_common::RoleId;
 
-        for _ in 0..3 {
-            let authorization = grant_for_user(&db, user_id, target.clone())
-                .await
-                .unwrap()
-                .expect("unlimited ticket should grant");
-            assert_eq!(authorization.ticket_id(), Some(ticket_id));
-        }
-
-        assert_eq!(
-            e::Ticket::Entity::find_by_id(ticket_id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .uses_left,
-            None,
-        );
-    }
-
-    /// A bounded self-service ticket grants exactly as many times as it has
-    /// uses, spending one per grant, then stops authorizing once exhausted.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn bounded_grant_spends_one_then_denies_at_zero() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (ticket_id, _secret) =
-            insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-
-        let authorization = grant_for_user(&db, user_id, target.clone())
+        let (db, login_protection, target, ticket_id, secret) = ticket_fixture(false, None).await;
+        let policy = PostQuantumPolicy::default();
+        let validate = || {
+            validate_ticket(
+                &db,
+                &login_protection,
+                &secret,
+                None,
+                Protocol::Http,
+                &policy,
+            )
+        };
+        let user_id = e::Ticket::Entity::find_by_id(ticket_id)
+            .one(&db)
             .await
             .unwrap()
-            .expect("a fresh bounded ticket should grant once");
-        assert_eq!(authorization.ticket_id(), Some(ticket_id));
-        assert_eq!(
-            e::Ticket::Entity::find_by_id(ticket_id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .uses_left,
-            Some(0),
-        );
-
-        // The use is gone: a second, separately-opened correlated session
-        // finds nothing to grant it.
-        assert!(
-            grant_for_user(&db, user_id, target.clone())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// A ticket that isn't self-service — one minted for `ticket-<secret>`
-    /// authentication — must never authorize a separately-authenticated
-    /// identity, however many uses it has left.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn admin_ticket_never_grants() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        insert_ticket(&db, user_id, target.id, false, None, None).await;
-
-        assert!(
-            grant_for_user(&db, user_id, target)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// A self-service ticket past its expiry must never grant, even if it
-    /// still has uses left.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn expired_self_service_ticket_never_grants() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let past = OffsetDateTime::now_utc() - time::Duration::seconds(60);
-        insert_ticket(&db, user_id, target.id, true, None, Some(past)).await;
-
-        assert!(
-            grant_for_user(&db, user_id, target)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    /// Two sessions racing for a bounded ticket's last use must not both
-    /// spend it, but a second eligible ticket lets the loser through instead
-    /// of being denied outright.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn grant_falls_through_to_next_ticket_when_a_race_is_lost() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (first_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-        let (second_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-
-        let (first, second) = tokio::join!(
-            grant_for_user(&db, user_id, target.clone()),
-            grant_for_user(&db, user_id, target.clone()),
-        );
-        let granted: HashSet<Uuid> = [first.unwrap(), second.unwrap()]
-            .into_iter()
-            .flatten()
-            .map(|authorization| {
-                authorization
-                    .ticket_id()
-                    .expect("grant carries a ticket id")
-            })
-            .collect();
-        // Both requests found a ticket to spend rather than one losing the
-        // race outright, and each spent a distinct ticket.
-        assert_eq!(granted, HashSet::from([first_id, second_id]));
-
-        for ticket_id in [first_id, second_id] {
-            assert_eq!(
-                e::Ticket::Entity::find_by_id(ticket_id)
-                    .one(&db)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .uses_left,
-                Some(0),
-            );
-        }
-    }
-
-    /// When both an unlimited and a bounded ticket are eligible, the
-    /// unlimited one is preferred and the bounded one is left completely
-    /// untouched — not even inspected for a race, since it's never a
-    /// candidate once an unlimited ticket exists.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn grant_prefers_unlimited_ticket_and_leaves_bounded_one_untouched() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (unlimited_id, _) = insert_ticket(&db, user_id, target.id, true, None, None).await;
-        let (bounded_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-
-        let authorization = grant_for_user(&db, user_id, target)
-            .await
             .unwrap()
-            .expect("an eligible ticket should grant");
-        assert_eq!(authorization.ticket_id(), Some(unlimited_id));
+            .user_id;
 
-        assert_eq!(
-            e::Ticket::Entity::find_by_id(bounded_id)
-                .one(&db)
-                .await
-                .unwrap()
-                .unwrap()
-                .uses_left,
-            Some(1),
-        );
-    }
-
-    /// The per-request re-check must not consider `uses_left` on the specific
-    /// ticket it was granted through — the session's use was already spent
-    /// (or never needed) when it was granted — but must still respect that
-    /// ticket's `self_service` and expiry.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn recheck_ignores_uses_left_but_respects_self_service_and_expiry() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (ticket_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-
-        // Spend the only use, exactly as the opening request of a correlated
-        // session would.
-        let authorization = grant_for_user(&db, user_id, target.clone())
-            .await
-            .unwrap()
-            .expect("a fresh bounded ticket should grant");
-        assert_eq!(authorization.ticket_id(), Some(ticket_id));
-        // Every later request in that same session re-checks the grant; it
-        // must still see it as active although uses_left is now 0.
-        assert!(
-            has_active_self_service_ticket(&db, ticket_id, user_id, target.id)
-                .await
-                .unwrap()
-        );
-
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (admin_ticket_id, _) = insert_ticket(&db, user_id, target.id, false, None, None).await;
-        assert!(
-            !has_active_self_service_ticket(&db, admin_ticket_id, user_id, target.id)
-                .await
-                .unwrap()
-        );
-
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let past = OffsetDateTime::now_utc() - time::Duration::seconds(60);
-        let (expired_ticket_id, _) =
-            insert_ticket(&db, user_id, target.id, true, None, Some(past)).await;
-        assert!(
-            !has_active_self_service_ticket(&db, expired_ticket_id, user_id, target.id)
-                .await
-                .unwrap()
-        );
-    }
-
-    /// The re-check must target the *specific* ticket a session was granted
-    /// through, not just any self-service ticket matching the user/target: a
-    /// used-up sibling ticket must not paper over the granting ticket having
-    /// been revoked.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn recheck_targets_the_granting_ticket_not_a_sibling() {
-        let (db, _login_protection, target, user_id) = db_fixture(false).await;
-        let (granting_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-        let (sibling_id, _) = insert_ticket(&db, user_id, target.id, true, Some(1), None).await;
-
-        // The sibling is used up independently but stays unexpired — exactly
-        // the row that would previously have satisfied a (user, target)-only
-        // re-check regardless of which ticket actually opened the session.
-        e::Ticket::spend_use(&db, sibling_id).await.unwrap();
-
-        // The granting ticket is revoked.
-        e::Ticket::Entity::delete_by_id(granting_id)
+        e::Ticket::Entity::update_many()
+            .col_expr(
+                e::Ticket::Column::Origin,
+                Expr::value(e::Ticket::TicketOrigin::RoleAccess),
+            )
             .exec(&db)
             .await
             .unwrap();
+        assert!(validate().await.unwrap().is_none());
 
-        assert!(
-            !has_active_self_service_ticket(&db, granting_id, user_id, target.id)
-                .await
-                .unwrap()
-        );
+        let role_id = RoleId(Uuid::new_v4());
+        e::Role::Entity::insert(e::Role::ActiveModel {
+            id: Set(role_id),
+            name: Set("ops".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            provider: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        e::TargetRoleAssignment::Entity::insert(e::TargetRoleAssignment::ActiveModel {
+            target_id: Set(target.id),
+            role_id: Set(role_id),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        e::UserRoleAssignment::Entity::insert(e::UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(None),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        assert!(validate().await.unwrap().is_some());
+
+        e::UserRoleAssignment::Entity::update_many()
+            .col_expr(
+                e::UserRoleAssignment::Column::RevokedAt,
+                Expr::value(Some(OffsetDateTime::now_utc())),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(validate().await.unwrap().is_none());
     }
 
     struct FixedPolicy(bool);
@@ -1116,6 +982,7 @@ mod tests {
             String::new(),
             Box::new(FixedPolicy(satisfied)),
             tx,
+            None,
         )
     }
 

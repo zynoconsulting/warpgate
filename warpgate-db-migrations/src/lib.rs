@@ -111,6 +111,18 @@ mod m00097_ssh_client_key_provider;
 mod m00098_gitops_sync;
 mod m00099_unique_admin_role_names;
 mod m00100_admin_role_builtin;
+mod m00101_s3_blank_prefix_keys;
+mod m00102_recording_node_id;
+mod m00103_ldap_object_uuid_type;
+mod m00104_ticket_origin;
+mod m00105_sso_credential_subject;
+mod m00106_gitops_and_ssh_key_permissions;
+mod m00107_preauth_limits;
+mod m00108_ssh_post_quantum_host_key;
+mod m00109_post_quantum_policy;
+mod m00110_ssh_post_quantum_client_key;
+mod m00111_post_quantum_services;
+mod m00112_normalize_legacy_public_keys;
 
 pub(crate) mod helpers;
 
@@ -224,6 +236,18 @@ impl MigratorTrait for Migrator {
             Box::new(m00098_gitops_sync::Migration),
             Box::new(m00099_unique_admin_role_names::Migration),
             Box::new(m00100_admin_role_builtin::Migration),
+            Box::new(m00101_s3_blank_prefix_keys::Migration),
+            Box::new(m00102_recording_node_id::Migration),
+            Box::new(m00103_ldap_object_uuid_type::Migration),
+            Box::new(m00104_ticket_origin::Migration),
+            Box::new(m00105_sso_credential_subject::Migration),
+            Box::new(m00106_gitops_and_ssh_key_permissions::Migration),
+            Box::new(m00107_preauth_limits::Migration),
+            Box::new(m00108_ssh_post_quantum_host_key::Migration),
+            Box::new(m00109_post_quantum_policy::Migration),
+            Box::new(m00110_ssh_post_quantum_client_key::Migration),
+            Box::new(m00111_post_quantum_services::Migration),
+            Box::new(m00112_normalize_legacy_public_keys::Migration),
         ]
     }
 }
@@ -357,9 +381,14 @@ pub(crate) async fn migrate_up_to(db: &DatabaseConnection, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectOptions, Database};
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ActiveModelTrait, EntityTrait, SqlxSqliteConnector};
     use sea_orm_migration::{MigrationName, MigratorTrait};
+    use uuid::Uuid;
+    use warpgate_common::UserId;
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::{PublicKeyCredential, User};
 
     use super::{
         Migrator, legacy_m00078_fix_credential_policy_publickey,
@@ -410,19 +439,69 @@ mod tests {
     #[tokio::test]
     async fn sqlite_migrations_run_through_a_pool() {
         set_config_migration_values(ConfigMigrationValues::default());
-        let path = std::env::temp_dir().join(format!(
-            "warpgate-migrations-{}.sqlite3",
-            std::process::id()
-        ));
-        let mut opt = ConnectOptions::new(format!("sqlite://{}?mode=rwc", path.display()));
-        opt.max_connections(100);
-        let db = Database::connect(opt).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Opened by filename: a Windows path does not survive a `sqlite:` URL
+        let pool = SqlitePoolOptions::new()
+            .max_connections(100)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(dir.path().join("db.sqlite3"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
+        let fork_steps = Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m00104_ticket_origin")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        migrate_database_up(&db, fork_steps).await.unwrap();
+        let user_id = UserId(Uuid::new_v4());
+        User::ActiveModel {
+            id: Set(user_id),
+            username: Set("legacy-key-user".to_owned()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({ "ssh": ["publickey"] })),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let fixture = include_str!("../../tests/ssh-keys/wg/client-ed25519.pub").trim();
+        let key = PublicKeyCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user_id),
+            openssh_public_key: Set(fixture.to_owned()),
+            label: Set("existing label".to_owned()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        migrate_database(&db).await.unwrap();
+        let migrated = PublicKeyCredential::Entity::find_by_id(key.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            migrated.openssh_public_key,
+            fixture
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(migrated.user_id, user_id);
+        assert_eq!(migrated.label, key.label);
         migrate_database(&db).await.unwrap();
         migrate_database_down(&db, 1).await.unwrap();
         migrate_database_up(&db, 1).await.unwrap();
 
         db.close().await.unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 }

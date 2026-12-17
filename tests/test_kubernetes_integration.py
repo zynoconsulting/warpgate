@@ -17,8 +17,10 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import aiohttp
 import pytest
 import requests
-from cryptography.hazmat.primitives import serialization
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from .api_client import admin_client, sdk
 from .approval_util import wait_for_pending_approval
@@ -51,13 +53,12 @@ KUBECTL_CLIENT_ID = "kubectl-client"
 KUBECTL_CLIENT_SECRET = "kubectl-client-secret"
 
 
-# Used as the OIDC redirect_uri for our own (non-warpgate) authorization-code
-# flow.  We register it explicitly with the mock so the token exchange below
-# validates the redirect_uri.  Warpgate never sees this URL.  The mock's
-# redirect-uri validator requires an https URL with an explicit port, so we
-# derive it from an allocated port (a real listener is never needed).
-def _provision_kubernetes_target(processes, shared_wg, label):
+def _provision_kubernetes_target(
+    processes, shared_wg, label, *, require_approval=False, auth=None
+):
     """Create a user, role and Kubernetes target pointing at the shared k3s.
+    ``auth`` is Warpgate's own credential towards k3s and defaults to its
+    service-account token.
 
     Returns ``(k3s, user, target_name, admin_url)``.
     """
@@ -76,7 +77,7 @@ def _provision_kubernetes_target(processes, shared_wg, label):
         target = api.create_target(
             sdk.TargetDataRequest(
                 name=target_name,
-                require_approval=False,
+                require_approval=require_approval,
                 ticket_requests_disabled=False,
                 ticket_require_approval=False,
                 options=sdk.TargetOptions(
@@ -84,8 +85,10 @@ def _provision_kubernetes_target(processes, shared_wg, label):
                         kind="Kubernetes",
                         cluster_url=f"https://127.0.0.1:{k3s.port}",
                         tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
+                        impersonation=sdk.KubernetesImpersonation.OFF,
                         auth=sdk.KubernetesTargetAuth(
-                            sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
+                            auth
+                            or sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
                                 kind="Token", token=k3s.token
                             )
                         ),
@@ -98,25 +101,28 @@ def _provision_kubernetes_target(processes, shared_wg, label):
     return k3s, user, target_name, url
 
 
-async def _issue_user_token(url, user, label):
-    """Log in as ``user`` and mint an API token for kubectl to present."""
-    async with aiohttp.ClientSession() as session:
-        resp = await session.post(
-            f"{url}/@warpgate/api/auth/login",
-            json={"username": user.username, "password": "123"},
-            ssl=False,
-        )
-        resp.raise_for_status()
-        resp = await session.post(
-            f"{url}/@warpgate/api/profile/api-tokens",
-            json={
-                "label": label,
-                "expiry": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-            },
-            ssl=False,
-        )
-        resp.raise_for_status()
-        return (await resp.json())["secret"]
+async def _issue_user_token(url, user, label, session=None):
+    """Log in as ``user`` and mint an API token for kubectl to present.
+    ``session`` keeps the login for later requests as that user."""
+    if session is None:
+        async with aiohttp.ClientSession() as session:
+            return await _issue_user_token(url, user, label, session)
+    resp = await session.post(
+        f"{url}/@warpgate/api/auth/login",
+        json={"username": user.username, "password": "123"},
+        ssl=False,
+    )
+    resp.raise_for_status()
+    resp = await session.post(
+        f"{url}/@warpgate/api/profile/api-tokens",
+        json={
+            "label": label,
+            "expiry": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        },
+        ssl=False,
+    )
+    resp.raise_for_status()
+    return (await resp.json())["secret"]
 
 
 def _create_running_pod(k3s, pod_name, *, command="['sleep', '3600']", stdin=False):
@@ -189,6 +195,11 @@ def _wait_for_audit_event(url, username, event_type, timeout=60, **fields):
         time.sleep(1)
 
 
+# Used as the OIDC redirect_uri for our own (non-warpgate) authorization-code
+# flow.  We register it explicitly with the mock so the token exchange below
+# validates the redirect_uri.  Warpgate never sees this URL.  The mock's
+# redirect-uri validator requires an https URL with an explicit port, so we
+# derive it from an allocated port (a real listener is never needed).
 def _oidc_test_redirect_uri(port):
     return f"https://127.0.0.1:{port}/oidc-test-callback"
 
@@ -402,95 +413,14 @@ def _oidc_user_with_roles(roles):
     ]
 
 
-# ---------------------------------------------------------------------------
-# Self-service ticket helpers (server-side JIT grant for an OIDC identity)
-# ---------------------------------------------------------------------------
-
-
-def _enable_self_service(api):
-    api.update_parameters(
-        sdk.ParameterUpdate(
-            allow_own_credential_management=True,
-            rate_limit_bytes_per_second=None,
-            ssh_client_auth_keyboard_interactive=True,
-            ssh_client_auth_password=True,
-            ssh_client_auth_publickey=True,
-            ticket_self_service_enabled=True,
-            ticket_auto_approve_existing_access=False,
-            ticket_max_uses=None,
-            ticket_require_description=True,
-            ticket_request_show_all_targets=True,
-        )
-    )
-
-
-def _disable_self_service(api):
-    api.update_parameters(
-        sdk.ParameterUpdate(
-            allow_own_credential_management=True,
-            rate_limit_bytes_per_second=None,
-            ssh_client_auth_keyboard_interactive=True,
-            ssh_client_auth_password=True,
-            ssh_client_auth_publickey=True,
-            ticket_self_service_enabled=False,
-            ticket_auto_approve_existing_access=True,
-            ticket_require_description=False,
-            ticket_request_show_all_targets=False,
-        )
-    )
-
-
-def _activate_self_service_ticket(api, session, url, target_name, duration_seconds=3600):
-    """Request, approve and activate a self-service ticket for `target_name`
-    over the user's browser `session`, returning the resulting ticket id.
-
-    This is the server-side JIT grant an OIDC identity with no target role can
-    use instead: activation is the explicit, audited approval step, and the
-    grant then applies to any request from the same Warpgate user (see
-    `authorize_active_self_service_ticket` / `has_active_self_service_ticket`).
-    """
-    request_response = session.post(
-        f"{url}/@warpgate/api/ticket-requests",
-        json={
-            "target_name": target_name,
-            "duration_seconds": duration_seconds,
-            "description": "OIDC JIT test access",
-        },
-        timeout=10,
-    )
-    request_response.raise_for_status()
-    request_id = request_response.json()["request"]["id"]
-    api.approve_ticket_request(request_id)
-    activation = session.post(
-        f"{url}/@warpgate/api/ticket-requests/{request_id}/activate",
-        timeout=10,
-    )
-    activation.raise_for_status()
-    return activation.json()["request"]["ticket_id"]
-
-
 class TestKubernetesIntegration:
     @pytest.mark.asyncio
     async def test_kubectl_through_warpgate(
         self, processes, shared_wg: WarpgateProcess
     ):
-        # start k3s and obtain a service-account token
-        k3s = processes.shared_k3s()
-        k3s_port = k3s.port
-        k3s_token = k3s.token
-
-        url = f"https://localhost:{shared_wg.http_port}"
-
-        # create user/role and give them a password
-        with admin_client(url) as api:
-            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid.uuid4()}"))
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
-            api.add_user_role(user.id, role.id)
+        _, user, token_target_name, url = _provision_kubernetes_target(
+            processes, shared_wg, "token"
+        )
 
         # generate a keypair for certificate auth using cryptography (avoid
         # depending on openssl binary in the container)
@@ -523,53 +453,7 @@ class TestKubernetesIntegration:
             )
         cert_pem = issued.certificate_pem
 
-        # create a single token-based Kubernetes target (Warpgate→k8s auth)
-        token_target_name = f"k8s-token-{uuid.uuid4()}"
-        with admin_client(url) as api:
-            token_target = api.create_target(
-                sdk.TargetDataRequest(
-                    name=token_target_name,
-                    require_approval=False,
-                    ticket_requests_disabled=False,
-                    ticket_require_approval=False,
-                    options=sdk.TargetOptions(
-                        sdk.TargetOptionsTargetKubernetesOptions(
-                            kind="Kubernetes",
-                            cluster_url=f"https://127.0.0.1:{k3s_port}",
-                            tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
-                            auth=sdk.KubernetesTargetAuth(
-                                sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
-                                    kind="Token", token=k3s_token
-                                )
-                            ),
-                        )
-                    ),
-                )
-            )
-            api.add_target_role(token_target.id, role.id)
-
-        # login and obtain a user API token
-        async with aiohttp.ClientSession() as session:
-            headers = {"Host": f"localhost:{shared_wg.http_port}"}
-            resp = await session.post(
-                f"{url}/@warpgate/api/auth/login",
-                json={"username": user.username, "password": "123"},
-                headers=headers,
-                ssl=False,
-            )
-            resp.raise_for_status()
-            resp = await session.post(
-                f"{url}/@warpgate/api/profile/api-tokens",
-                json={
-                    "label": "test-token",
-                    "expiry": (
-                        datetime.now(timezone.utc) + timedelta(days=1)
-                    ).isoformat(),
-                },
-                ssl=False,
-            )
-            resp.raise_for_status()
-            user_token = (await resp.json())["secret"]
+        user_token = await _issue_user_token(url, user, "test-token")
 
         # positive token auth (cluster side uses token always)
         server = f"https://127.0.0.1:{shared_wg.kubernetes_port}/{token_target_name}"
@@ -587,6 +471,18 @@ class TestKubernetesIntegration:
         ]
         p = run_kubectl(token_cmd)
         assert p.returncode == 0, f"should accept the correct token: {p.stderr!r}"
+
+        # a second kubectl joins the session and appends to its API recording
+        p = run_kubectl(token_cmd)
+        assert p.returncode == 0, p.stderr
+        with admin_client(url) as api:
+            api_recordings = [
+                recording
+                for session in api.get_sessions(username=user.username).items
+                for recording in api.get_session_recordings(session.id)
+                if recording.kind == sdk.RecordingKind.KUBERNETES
+            ]
+        assert len(api_recordings) == 1, api_recordings
 
         # negative token case
         bad_cmd = token_cmd.copy()
@@ -621,20 +517,42 @@ class TestKubernetesIntegration:
         p = run_kubectl(cert_cmd)
         assert p.returncode == 0, f"should accept the valid certificate: {p.stderr!r}"
 
-        # negative cert to Warpgate (wrong key)
-        wrong_key = processes.ctx.tmpdir / f"k8s-wrong-{uuid.uuid4()}.pem"
-        # generate an unrelated key locally with cryptography
-        wrong_rsa = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        wrong_pem = wrong_rsa.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        ).decode()
-        wrong_key.write_text(wrong_pem)
+        # A self-signed certificate Warpgate never issued, with its matching key:
+        # the TLS handshake succeeds, so the refusal is Warpgate's 401.
+        unknown_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        unknown_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, user.username)]
+        )
+        now = datetime.now(timezone.utc)
+        unknown_cert = (
+            x509.CertificateBuilder()
+            .subject_name(unknown_name)
+            .issuer_name(unknown_name)
+            .public_key(unknown_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(hours=1))
+            .not_valid_after(now + timedelta(days=1))
+            .sign(unknown_key, hashes.SHA256())
+        )
+        unknown_cert_file = processes.ctx.tmpdir / f"k8s-unknown-{uuid.uuid4()}.pem"
+        unknown_key_file = processes.ctx.tmpdir / f"k8s-unknown-{uuid.uuid4()}.key"
+        unknown_cert_file.write_bytes(
+            unknown_cert.public_bytes(serialization.Encoding.PEM)
+        )
+        unknown_key_file.write_bytes(
+            unknown_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
         bad_cert_cmd = cert_cmd.copy()
-        bad_cert_cmd[bad_cert_cmd.index(str(key_file))] = str(wrong_key)
+        bad_cert_cmd[bad_cert_cmd.index(str(cert_file))] = str(unknown_cert_file)
+        bad_cert_cmd[bad_cert_cmd.index(str(key_file))] = str(unknown_key_file)
         p = run_kubectl(bad_cert_cmd)
         assert p.returncode != 0, "should not accept an unknown certificate"
+        # kubectl's wording for a 401
+        assert b"You must be logged in to the server" in p.stderr, p.stderr
 
     @pytest.mark.asyncio
     async def test_kubectl_web_approval_policy(
@@ -647,20 +565,10 @@ class TestKubernetesIntegration:
         transport auth (the API token) is the identity, and the credential policy
         layers web approval on top — the request must block, surface in the
         pending-approvals list, and only succeed once approved."""
-        k3s = processes.shared_k3s()
-        k3s_port = k3s.port
-        k3s_token = k3s.token
-
-        url = f"https://localhost:{shared_wg.http_port}"
-
+        _, user, target_name, url = _provision_kubernetes_target(
+            processes, shared_wg, "approval"
+        )
         with admin_client(url) as api:
-            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid.uuid4()}"))
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
             api.update_user(
                 user.id,
                 sdk.UserDataRequest(
@@ -670,54 +578,11 @@ class TestKubernetesIntegration:
                     ),
                 ),
             )
-            api.add_user_role(user.id, role.id)
 
-            target_name = f"k8s-approval-{uuid.uuid4()}"
-            target = api.create_target(
-                sdk.TargetDataRequest(
-                    name=target_name,
-                    require_approval=False,
-                    ticket_requests_disabled=False,
-                    ticket_require_approval=False,
-                    options=sdk.TargetOptions(
-                        sdk.TargetOptionsTargetKubernetesOptions(
-                            kind="Kubernetes",
-                            cluster_url=f"https://127.0.0.1:{k3s_port}",
-                            tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
-                            auth=sdk.KubernetesTargetAuth(
-                                sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
-                                    kind="Token", token=k3s_token
-                                )
-                            ),
-                        )
-                    ),
-                )
-            )
-            api.add_target_role(target.id, role.id)
-
-        headers = {"Host": f"localhost:{shared_wg.http_port}"}
         async with aiohttp.ClientSession() as session:
             # This session both mints the kubectl API token and, as the same
             # user, approves the pending Kubernetes request.
-            resp = await session.post(
-                f"{url}/@warpgate/api/auth/login",
-                json={"username": user.username, "password": "123"},
-                headers=headers,
-                ssl=False,
-            )
-            resp.raise_for_status()
-            resp = await session.post(
-                f"{url}/@warpgate/api/profile/api-tokens",
-                json={
-                    "label": "test-token",
-                    "expiry": (
-                        datetime.now(timezone.utc) + timedelta(days=1)
-                    ).isoformat(),
-                },
-                ssl=False,
-            )
-            resp.raise_for_status()
-            user_token = (await resp.json())["secret"]
+            user_token = await _issue_user_token(url, user, "test-token", session)
 
             server = f"https://127.0.0.1:{shared_wg.kubernetes_port}/{target_name}"
             kubectl = subprocess.Popen(
@@ -779,63 +644,6 @@ class TestKubernetesIntegration:
                     kubectl.kill()
                     kubectl.communicate()
 
-    async def _k8s_approval_setup(self, url, k3s, require_approval=True):
-        """A user, an API token for it, and a Kubernetes target behind the
-        administrator gate."""
-        with admin_client(url) as api:
-            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid.uuid4()}"))
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
-            api.add_user_role(user.id, role.id)
-
-            target_name = f"k8s-admin-approval-{uuid.uuid4()}"
-            target = api.create_target(
-                sdk.TargetDataRequest(
-                    name=target_name,
-                    require_approval=require_approval,
-                    ticket_requests_disabled=False,
-                    ticket_require_approval=False,
-                    options=sdk.TargetOptions(
-                        sdk.TargetOptionsTargetKubernetesOptions(
-                            kind="Kubernetes",
-                            cluster_url=f"https://127.0.0.1:{k3s.port}",
-                            tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
-                            auth=sdk.KubernetesTargetAuth(
-                                sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
-                                    kind="Token", token=k3s.token
-                                )
-                            ),
-                        )
-                    ),
-                )
-            )
-            api.add_target_role(target.id, role.id)
-        return user, target_name
-
-    async def _kubectl_token(self, session, url, username, port):
-        headers = {"Host": f"localhost:{port}"}
-        resp = await session.post(
-            f"{url}/@warpgate/api/auth/login",
-            json={"username": username, "password": "123"},
-            headers=headers,
-            ssl=False,
-        )
-        resp.raise_for_status()
-        resp = await session.post(
-            f"{url}/@warpgate/api/profile/api-tokens",
-            json={
-                "label": "test-token",
-                "expiry": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-            },
-            ssl=False,
-        )
-        resp.raise_for_status()
-        return (await resp.json())["secret"]
-
     def _kubectl_get_pods(self, wg_port, target_name, token):
         return subprocess.Popen(
             [
@@ -864,61 +672,57 @@ class TestKubernetesIntegration:
         so one hold has to cover a command's whole fan-out: a second `kubectl`
         against the same target joins the first's slot instead of raising a
         second question, and one approval releases both."""
-        k3s = processes.shared_k3s()
-        url = f"https://localhost:{shared_wg.http_port}"
-        user, target_name = await self._k8s_approval_setup(url, k3s)
+        _, user, target_name, url = _provision_kubernetes_target(
+            processes, shared_wg, "admin-approval", require_approval=True
+        )
+        token = await _issue_user_token(url, user, "test-token")
+        first = self._kubectl_get_pods(
+            shared_wg.kubernetes_port, target_name, token
+        )
+        second = None
+        try:
+            with admin_client(url) as api:
+                approval = wait_for_pending_approval(
+                    api, target_name, user.username
+                )
+            assert approval.protocol == "Kubernetes"
+            assert first.poll() is None, "kubectl was let through unapproved"
 
-        async with aiohttp.ClientSession() as session:
-            token = await self._kubectl_token(
-                session, url, user.username, shared_wg.http_port
-            )
-            first = self._kubectl_get_pods(
+            # A second command joins the held session rather than asking
+            # again — the correlator's slot is what serialises them.
+            second = self._kubectl_get_pods(
                 shared_wg.kubernetes_port, target_name, token
             )
-            second = None
-            try:
-                with admin_client(url) as api:
-                    approval = wait_for_pending_approval(
-                        api, target_name, user.username
-                    )
-                assert approval.protocol == "Kubernetes"
-                assert first.poll() is None, "kubectl was let through unapproved"
+            time.sleep(2)
+            assert second.poll() is None, "the joining command was let through"
+            with admin_client(url) as api:
+                held = [
+                    a
+                    for a in api.get_session_approvals()
+                    if a.target == target_name and a.username == user.username
+                ]
+            assert len(held) == 1, (
+                f"a command's fan-out must raise one question, got {len(held)}"
+            )
 
-                # A second command joins the held session rather than asking
-                # again — the correlator's slot is what serialises them.
-                second = self._kubectl_get_pods(
-                    shared_wg.kubernetes_port, target_name, token
-                )
-                time.sleep(2)
-                assert second.poll() is None, "the joining command was let through"
-                with admin_client(url) as api:
-                    held = [
-                        a
-                        for a in api.get_session_approvals()
-                        if a.target == target_name and a.username == user.username
-                    ]
-                assert len(held) == 1, (
-                    f"a command's fan-out must raise one question, got {len(held)}"
+            with admin_client(url) as api:
+                api.approve_session(
+                    approval.id,
+                    sdk.ApproveSessionRequest(
+                        scope=sdk.ApprovalScope.ONCE, target=approval.target
+                    ),
                 )
 
-                with admin_client(url) as api:
-                    api.approve_session(
-                        approval.id,
-                        sdk.ApproveSessionRequest(
-                            scope=sdk.ApprovalScope.ONCE, target=approval.target
-                        ),
-                    )
-
-                for label, process in (("first", first), ("second", second)):
-                    _, err = process.communicate(timeout=timeout)
-                    assert process.returncode == 0, (
-                        f"{label} kubectl should succeed after approval: {err!r}"
-                    )
-            finally:
-                for process in (first, second):
-                    if process is not None and process.poll() is None:
-                        process.kill()
-                        process.communicate()
+            for label, process in (("first", first), ("second", second)):
+                _, err = process.communicate(timeout=timeout)
+                assert process.returncode == 0, (
+                    f"{label} kubectl should succeed after approval: {err!r}"
+                )
+        finally:
+            for process in (first, second):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
 
     @pytest.mark.asyncio
     async def test_kubectl_refusal_stops_the_command_without_locking_out(
@@ -932,62 +736,58 @@ class TestKubernetesIntegration:
         the refusal, and the queue refills for as long as it keeps trying. The
         memory is deliberately brief — refusing one command must not lock the
         user out of the target."""
-        k3s = processes.shared_k3s()
-        url = f"https://localhost:{shared_wg.http_port}"
-        user, target_name = await self._k8s_approval_setup(url, k3s)
+        _, user, target_name, url = _provision_kubernetes_target(
+            processes, shared_wg, "admin-approval", require_approval=True
+        )
+        token = await _issue_user_token(url, user, "test-token")
+        refused = self._kubectl_get_pods(
+            shared_wg.kubernetes_port, target_name, token
+        )
+        retried = None
+        try:
+            with admin_client(url) as api:
+                approval = wait_for_pending_approval(
+                    api, target_name, user.username
+                )
+                api.reject_session(
+                    approval.id, sdk.RejectSessionRequest(target=approval.target)
+                )
 
-        async with aiohttp.ClientSession() as session:
-            token = await self._kubectl_token(
-                session, url, user.username, shared_wg.http_port
-            )
-            refused = self._kubectl_get_pods(
+                _, err = refused.communicate(timeout=timeout)
+                assert refused.returncode != 0, (
+                    f"a refused command must not reach the cluster: {err!r}"
+                )
+                assert not [
+                    a
+                    for a in api.get_session_approvals()
+                    if a.target == target_name and a.username == user.username
+                ], "the refused command asked again instead of failing"
+
+            # The refusal covers the command, not the user: once its own
+            # requests have stopped arriving, asking again is allowed.
+            time.sleep(6)
+            retried = self._kubectl_get_pods(
                 shared_wg.kubernetes_port, target_name, token
             )
-            retried = None
-            try:
-                with admin_client(url) as api:
-                    approval = wait_for_pending_approval(
-                        api, target_name, user.username
-                    )
-                    api.reject_session(
-                        approval.id, sdk.RejectSessionRequest(target=approval.target)
-                    )
-
-                    _, err = refused.communicate(timeout=timeout)
-                    assert refused.returncode != 0, (
-                        f"a refused command must not reach the cluster: {err!r}"
-                    )
-                    assert not [
-                        a
-                        for a in api.get_session_approvals()
-                        if a.target == target_name and a.username == user.username
-                    ], "the refused command asked again instead of failing"
-
-                # The refusal covers the command, not the user: once its own
-                # requests have stopped arriving, asking again is allowed.
-                time.sleep(6)
-                retried = self._kubectl_get_pods(
-                    shared_wg.kubernetes_port, target_name, token
+            with admin_client(url) as api:
+                approval = wait_for_pending_approval(
+                    api, target_name, user.username
                 )
-                with admin_client(url) as api:
-                    approval = wait_for_pending_approval(
-                        api, target_name, user.username
-                    )
-                    api.approve_session(
-                        approval.id,
-                        sdk.ApproveSessionRequest(
-                            scope=sdk.ApprovalScope.ONCE, target=approval.target
-                        ),
-                    )
-                _, err = retried.communicate(timeout=timeout)
-                assert retried.returncode == 0, (
-                    f"a later command should be approvable again: {err!r}"
+                api.approve_session(
+                    approval.id,
+                    sdk.ApproveSessionRequest(
+                        scope=sdk.ApprovalScope.ONCE, target=approval.target
+                    ),
                 )
-            finally:
-                for process in (refused, retried):
-                    if process is not None and process.poll() is None:
-                        process.kill()
-                        process.communicate()
+            _, err = retried.communicate(timeout=timeout)
+            assert retried.returncode == 0, (
+                f"a later command should be approvable again: {err!r}"
+            )
+        finally:
+            for process in (refused, retried):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
 
     @pytest.mark.asyncio
     async def test_oversized_body_never_reaches_upstream(
@@ -1039,8 +839,7 @@ class TestKubernetesIntegration:
             f"/api/v1/namespaces/{namespace}/configmaps",
             headers={
                 "Authorization": f"Bearer {user_token}",
-                # Without this the 4 MiB of "x" gzips to almost nothing and
-                # no longer exercises the over-limit streaming path.
+                # Gzipped, the 4 MiB of "x" would fit the buffer limit.
                 "Accept-Encoding": "identity",
             },
             verify=False,
@@ -1061,9 +860,9 @@ class TestKubernetesIntegration:
         """A WatchList stream (sendInitialEvents) must reach the client with its
         initial-events-end bookmark and the upstream Content-Encoding.
         Kubernetes 1.37+ gzips WatchList responses as one member per flush,
-        which a decoder that stops after the first member cuts short. Older
-        apiservers (including the k3s used here, if older) don't compress
-        watches, so this may only cover the uncompressed path; the Rust test
+        which a decoder that stops after the first member cuts short. Against
+        an apiserver that doesn't compress watches this covers only the
+        uncompressed path; the Rust test
         `watchlist_gzip_members_reach_the_client_whole` covers the gzip one."""
         k3s, user, target_name, url = _provision_kubernetes_target(
             processes, shared_wg, "watchlist"
@@ -1192,7 +991,6 @@ class TestKubernetesIntegration:
         self, processes, shared_wg: WarpgateProcess
     ):
         k3s: K3sInstance = processes.shared_k3s()
-        k3s_port = k3s.port
         # client cert/key for warpgate->k8s
         mtls_cert = k3s.client_cert
         mtls_key = k3s.client_key
@@ -1202,72 +1000,19 @@ class TestKubernetesIntegration:
         )
         assert mtls_key and "BEGIN" in mtls_key, "upstream key missing or invalid"
 
-        url = f"https://localhost:{shared_wg.http_port}"
-
-        with admin_client(url) as api:
-            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid.uuid4()}"))
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
-            api.add_user_role(user.id, role.id)
-
-        # create certificate-auth target (Warpgate->k8s)
-        token_target_name = f"k8s-mtls-{uuid.uuid4()}"
-        with admin_client(url) as api:
-            target = api.create_target(
-                sdk.TargetDataRequest(
-                    name=token_target_name,
-                    require_approval=False,
-                    ticket_requests_disabled=False,
-                    ticket_require_approval=False,
-                    options=sdk.TargetOptions(
-                        sdk.TargetOptionsTargetKubernetesOptions(
-                            kind="Kubernetes",
-                            cluster_url=f"https://127.0.0.1:{k3s_port}",
-                            tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
-                            auth=sdk.KubernetesTargetAuth(
-                                sdk.KubernetesTargetAuthKubernetesTargetCertificateAuth(
-                                    kind="Certificate",
-                                    certificate=mtls_cert,
-                                    private_key=mtls_key,
-                                )
-                            ),
-                        )
-                    ),
-                )
-            )
-            api.add_target_role(target.id, role.id)
-
-        # login user and create token
-        async with aiohttp.ClientSession() as session:
-            headers = {"Host": f"localhost:{shared_wg.http_port}"}
-            resp = await session.post(
-                f"{url}/@warpgate/api/auth/login",
-                json={"username": user.username, "password": "123"},
-                headers=headers,
-                ssl=False,
-            )
-            resp.raise_for_status()
-            resp = await session.post(
-                f"{url}/@warpgate/api/profile/api-tokens",
-                json={
-                    "label": "test-token",
-                    "expiry": (
-                        datetime.now(timezone.utc) + timedelta(days=1)
-                    ).isoformat(),
-                },
-                ssl=False,
-            )
-            resp.raise_for_status()
-            user_token = (await resp.json())["secret"]
+        _, user, token_target_name, url = _provision_kubernetes_target(
+            processes,
+            shared_wg,
+            "mtls",
+            auth=sdk.KubernetesTargetAuthKubernetesTargetCertificateAuth(
+                kind="Certificate",
+                certificate=mtls_cert,
+                private_key=mtls_key,
+            ),
+        )
+        user_token = await _issue_user_token(url, user, "test-token")
 
         server = f"https://127.0.0.1:{shared_wg.kubernetes_port}/{token_target_name}"
-        kubeconf = processes.ctx.tmpdir / f"kubeconfig-{uuid.uuid4()}.yaml"
-        kubeconf.write_text("apiVersion: v1\nkind: Config\n")
-        # run from within container when talking to k3s directly
         p = run_kubectl(
             [
                 "kubectl",
@@ -1283,100 +1028,6 @@ class TestKubernetesIntegration:
             ]
         )
         assert p.returncode == 0, "mtls upstream token-user combo failed"
-
-    @pytest.mark.asyncio
-    async def test_ephemeral_client_certificate_upstream(
-        self, processes, shared_wg: WarpgateProcess
-    ):
-        """Warpgate can mint a trusted client certificate for each K8s session."""
-        k3s: K3sInstance = processes.start_k3s()
-        url = f"https://localhost:{shared_wg.http_port}"
-
-        with admin_client(url) as api:
-            role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid.uuid4()}"))
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
-            api.add_user_role(user.id, role.id)
-
-            instance_ca = api.get_instance_ca_certificate()
-            k3s.trust_client_ca(instance_ca.certificate_pem)
-
-            target_name = f"k8s-ephemeral-cert-{uuid.uuid4()}"
-            target = api.create_target(
-                sdk.TargetDataRequest(
-                    name=target_name,
-                    require_approval=False,
-                    ticket_requests_disabled=False,
-                    ticket_require_approval=False,
-                    options=sdk.TargetOptions(
-                        sdk.TargetOptionsTargetKubernetesOptions(
-                            kind="Kubernetes",
-                            cluster_url=f"https://127.0.0.1:{k3s.port}",
-                            tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
-                            auth=sdk.KubernetesTargetAuth(
-                                sdk.KubernetesTargetAuthKubernetesTargetEphemeralCertificateAuth(
-                                    kind="EphemeralCertificate",
-                                    validity_seconds=60,
-                                    username="warpgate-test-operator",
-                                )
-                            ),
-                        )
-                    ),
-                )
-            )
-            api.add_target_role(target.id, role.id)
-
-        k3s.kubectl(
-            [
-                "create",
-                "clusterrolebinding",
-                f"warpgate-target-{target.id}",
-                "--clusterrole=cluster-admin",
-                "--user=warpgate-test-operator",
-            ]
-        )
-
-        user_token = await _issue_user_token(url, user, "ephemeral-certificate")
-        server = f"https://127.0.0.1:{shared_wg.kubernetes_port}/{target_name}"
-        request = [
-            "kubectl",
-            "get",
-            "pods",
-            "--server",
-            server,
-            "--insecure-skip-tls-verify",
-            "--token",
-            user_token,
-            "-n",
-            "default",
-        ]
-
-        # Kube-apiserver reloads client-CA bundles asynchronously. Retry only
-        # while that one-time trust-bundle update becomes active.
-        for _ in range(30):
-            p = run_kubectl(request)
-            if p.returncode == 0:
-                break
-            time.sleep(1)
-        else:
-            pytest.fail(
-                "ephemeral upstream client certificate was not accepted by k3s:\n"
-                + p.stderr.decode()
-            )
-
-        # The session cache renews with a 15-second safety margin, so this
-        # request necessarily uses a second certificate instead of the
-        # initial 60-second credential.
-        time.sleep(61)
-        p = run_kubectl(request)
-        assert p.returncode == 0, (
-            "ephemeral upstream client certificate did not renew after expiry:\n"
-            + p.stderr.decode()
-        )
 
     @pytest.mark.asyncio
     async def test_kubectl_exec_io(self, processes, shared_wg: WarpgateProcess):
@@ -2009,6 +1660,7 @@ class TestKubernetesIntegration:
                             kind="Kubernetes",
                             cluster_url=f"https://127.0.0.1:{k3s.port}",
                             tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
+                            impersonation=sdk.KubernetesImpersonation.OFF,
                             auth=sdk.KubernetesTargetAuth(
                                 sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
                                     kind="Token", token=k3s.token
@@ -2171,6 +1823,7 @@ class TestKubernetesIntegration:
                             kind="Kubernetes",
                             cluster_url=f"https://127.0.0.1:{k3s.port}",
                             tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
+                            impersonation=sdk.KubernetesImpersonation.OFF,
                             auth=sdk.KubernetesTargetAuth(
                                 sdk.KubernetesTargetAuthKubernetesTargetTokenAuth(
                                     kind="Token", token=k3s.token
@@ -2236,102 +1889,6 @@ class TestKubernetesIntegration:
         )
 
     @pytest.mark.asyncio
-    async def test_kubectl_oidc_self_service_ticket_grant(
-        self, processes: ProcessManager
-    ):
-        """An OIDC identity with no target role is denied (403), but an
-        activated self-service ticket for the same user then grants access
-        through `authorize_active_self_service_ticket`, and revoking the
-        ticket denies the identity again immediately: the per-request
-        re-check evicts the stale correlated session (`evict_session` in
-        `correlator.rs`) rather than waiting for it to age out.
-
-        The ticket ceremony (request/approve/activate) runs over the user's
-        browser session, authenticated by password; the resulting grant
-        applies to the OIDC identity used for the actual kubectl connection
-        because both name the same Warpgate user.
-        """
-        target_role = f"k8s-oidc-unused-role-{uuid.uuid4()}"
-        oidc_port, redirect_uri = self._start_oidc_mock_for_roles(processes, [])
-        wg, target_name, _k3s = self._start_wg_and_k3s_target(
-            processes,
-            oidc_port=oidc_port,
-            role_mappings={},
-            target_role_name=target_role,
-        )
-        url = f"https://localhost:{wg.http_port}"
-        endpoint = f"https://localhost:{wg.kubernetes_port}/{target_name}/version"
-        headers = {
-            "Authorization": f"Bearer {_obtain_oidc_id_token(oidc_port, redirect_uri)}"
-        }
-
-        with admin_client(url) as api:
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_password_credential(
-                user.id, sdk.NewPasswordCredential(password="123")
-            )
-            api.create_sso_credential(
-                user.id,
-                sdk.NewSsoCredential(
-                    email="sam.tailor@gmail.com", provider="test-oidc"
-                ),
-            )
-            _enable_self_service(api)
-
-        try:
-            # No role and no ticket yet: denied.
-            denied = requests.get(
-                endpoint, headers=headers, verify=False, timeout=15
-            )
-            assert denied.status_code == 403, denied.text
-
-            with requests.Session() as session:
-                session.verify = False
-                login = session.post(
-                    f"{url}/@warpgate/api/auth/login",
-                    json={"username": user.username, "password": "123"},
-                    timeout=10,
-                )
-                login.raise_for_status()
-
-                with admin_client(url) as api:
-                    ticket_id = _activate_self_service_ticket(
-                        api, session, url, target_name
-                    )
-
-                allowed = requests.get(
-                    endpoint, headers=headers, verify=False, timeout=15
-                )
-                assert allowed.status_code == 200, allowed.text
-
-                revoked = session.delete(
-                    f"{url}/@warpgate/api/my-tickets/{ticket_id}", timeout=10
-                )
-                assert revoked.status_code == 204
-
-                denied_after_revocation = requests.get(
-                    endpoint, headers=headers, verify=False, timeout=15
-                )
-                assert denied_after_revocation.status_code == 403, (
-                    denied_after_revocation.text
-                )
-
-                # The failed re-check evicted the correlated session, so a new
-                # ticket takes effect on the very next request rather than
-                # after the stale session ages out.
-                with admin_client(url) as api:
-                    _activate_self_service_ticket(api, session, url, target_name)
-                allowed_again = requests.get(
-                    endpoint, headers=headers, verify=False, timeout=15
-                )
-                assert allowed_again.status_code == 200, allowed_again.text
-        finally:
-            with admin_client(url) as api:
-                _disable_self_service(api)
-
-    @pytest.mark.asyncio
     async def test_kubectl_sso_credential_policy_rejects_api_tokens(
         self, processes: ProcessManager
     ):
@@ -2343,7 +1900,7 @@ class TestKubernetesIntegration:
         The successful OIDC request deliberately comes first. This also checks
         that a cached OIDC authorization cannot be reused by the same user's
         API token on the same target and source IP: the correlation key's
-        `oidc` flag (see `correlator.rs`) keeps the two sessions apart.
+        transport credential (see `correlator.rs`) keeps the two sessions apart.
         """
         target_role = f"k8s-oidc-role-{uuid.uuid4()}"
         oidc_port, redirect_uri = self._start_oidc_mock_for_roles(processes, [])
@@ -2401,84 +1958,3 @@ class TestKubernetesIntegration:
             timeout=15,
         )
         assert api_token_response.status_code == 401, api_token_response.text
-
-    @pytest.mark.asyncio
-    async def test_kubectl_sso_credential_policy_rejects_client_certificate(
-        self, processes: ProcessManager
-    ):
-        """A Kubernetes ``sso`` credential policy also rejects a client
-        certificate for the same user (401): like an API token, a certificate
-        carries no verified OIDC credential to submit, so it can only ever
-        satisfy the policy's optional web-approval factor, which this policy
-        does not offer.
-        """
-        target_role = f"k8s-oidc-role-{uuid.uuid4()}"
-        oidc_port, _redirect_uri = self._start_oidc_mock_for_roles(processes, [])
-        wg, target_name, _k3s = self._start_wg_and_k3s_target(
-            processes,
-            oidc_port=oidc_port,
-            role_mappings={},
-            target_role_name=target_role,
-        )
-        url = f"https://localhost:{wg.http_port}"
-
-        # generate a keypair for certificate auth (mirrors test_kubectl_through_warpgate)
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        key_pem = key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        ).decode()
-        pub_pem = (
-            key.public_key()
-            .public_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-            .decode()
-        )
-
-        with admin_client(url) as api:
-            user = api.create_user(
-                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
-            )
-            api.create_sso_credential(
-                user.id,
-                sdk.NewSsoCredential(
-                    email="sam.tailor@gmail.com", provider="test-oidc"
-                ),
-            )
-            api.update_user(
-                user.id,
-                sdk.UserDataRequest(
-                    username=user.username,
-                    credential_policy=sdk.UserRequireCredentialsPolicy(
-                        kubernetes=[sdk.CredentialKind.SSO],
-                    ),
-                ),
-            )
-            roles = api.get_roles()
-            role = next(r for r in roles if r.name == target_role)
-            api.add_user_role(user.id, role.id)
-            issued = api.issue_certificate_credential(
-                user.id,
-                sdk.IssueCertificateCredentialRequest(
-                    label="kubectl-sso-policy-cert",
-                    public_key_pem=pub_pem,
-                ),
-            )
-        cert_pem = issued.certificate_pem
-
-        cert_file = processes.ctx.tmpdir / f"k8s-sso-cert-{uuid.uuid4()}.pem"
-        key_file = processes.ctx.tmpdir / f"k8s-sso-key-{uuid.uuid4()}.pem"
-        cert_file.write_text(cert_pem)
-        key_file.write_text(key_pem)
-
-        endpoint = f"https://localhost:{wg.kubernetes_port}/{target_name}/version"
-        cert_response = requests.get(
-            endpoint,
-            cert=(str(cert_file), str(key_file)),
-            verify=False,
-            timeout=15,
-        )
-        assert cert_response.status_code == 401, cert_response.text

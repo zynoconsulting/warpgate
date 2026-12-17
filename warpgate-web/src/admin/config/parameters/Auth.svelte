@@ -11,7 +11,6 @@
     import DurationInput from 'common/DurationInput.svelte'
     import InfoBox from 'common/InfoBox.svelte'
     import { api as gatewayApi } from 'gateway/lib/api'
-    import { link } from 'svelte-spa-router'
     import ParametersForm from './ParametersForm.svelte'
 
     let parameters: ParameterValues | undefined = $state()
@@ -22,7 +21,26 @@
     })
 </script>
 
-<ParametersForm title="authentication" bind:parameters>
+<ParametersForm
+    title="authentication"
+    fields={[
+        'allowOwnCredentialManagement',
+        'banner',
+        'maxApiTokenDurationSeconds',
+        'mfaEnforcement',
+        'mfaPolicyExemptSsoUsers',
+        'passwordLoginMode',
+        'passwordPolicy',
+        'ticketAutoApproveExistingAccess',
+        'ticketMaxDurationSeconds',
+        'ticketMaxUses',
+        'ticketRequestShowAllTargets',
+        'ticketRequireDescription',
+        'ticketSelfServiceEnabled',
+        'webAuthMaxAgeSeconds',
+    ]}
+    bind:parameters
+>
     {#snippet children(parameters)}
         <Section id="credentials" title="Credentials">
             <label

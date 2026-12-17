@@ -18,8 +18,8 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 ## SSH protocol
 
 * Only secure kex and encryption is allowed by default.
-* Per-target \`Allow insecure algorithms\` re-enables legacy DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets.
-* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow insecure algorithms\`.
+* Per-target \`Crypto level\`: \`Allow legacy algorithms\` re-enables DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets; \`Post-quantum key exchange only\` restricts key exchange to ML-KEM and sntrup761 hybrids.
+* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow legacy algorithms\`; post-quantum only needs OpenSSH 8.5+.
 
 ## Supported Warpgate credentials
 
@@ -110,7 +110,7 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 ## Warpgate ↔ target
 
 * Authenticates to the cluster with a client certificate (mTLS), a bearer token, an IAM role (EKS token), or a short-lived client certificate signed by the Warpgate instance CA.
-* Ephemeral certificates identify the user as \`warpgate:<username>\` and place them in the target-specific \`warpgate:target:<target-id>\` Kubernetes group. Install the instance CA certificate in the API server's client-CA bundle and bind that group to Kubernetes RBAC before enabling the auth mode.
+* Without a configured Kubernetes username, ephemeral certificates identify the user as \`warpgate:<username>\` and place them in the target-specific \`warpgate:target:<target-id>\` Kubernetes group. Install the instance CA certificate in the API server's client-CA bundle and bind that group to Kubernetes RBAC before enabling the auth mode.
 * TLS at target is optional.
 
 ## Warpgate ↔ client

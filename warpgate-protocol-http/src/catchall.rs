@@ -80,7 +80,7 @@ pub async fn catchall_endpoint(
         .start_target_session(authorization)
         .await;
     let admitted = match started {
-        Err(WarpgateError::UserSessionEnded | WarpgateError::TargetAccessRevoked) => {
+        Err(WarpgateError::UserSessionEnded) => {
             // got revoked in the meantime
             session.purge();
             return Err(poem::Error::from_status(
@@ -181,18 +181,6 @@ async fn get_target_for_request(
         ..
     }) = &ctx.auth
     {
-        // A cookie session stored from a pre-0.29 ticket login carries no
-        // ticket id, so its access can never be re-checked against the
-        // ticket table. It could once outlive a revoked or expired ticket
-        // forever; it no longer gets to.
-        let Some(ticket_id) = *ticket_id else {
-            let session = <&Session>::from_request_without_body(req).await?;
-            session.purge();
-            return Err(poem::Error::from_status(
-                poem::http::StatusCode::UNAUTHORIZED,
-            ));
-        };
-
         let Some(target) = config_provider.get_target_by_id(*target_id).await? else {
             return Ok(None);
         };
@@ -214,21 +202,19 @@ async fn get_target_for_request(
             return Ok(None);
         }
 
-        return Ok(
-            is_http_authorization(TargetAuthorization::for_ticket_session(
-                AuthStateUserInfo {
-                    id: *user_id,
-                    username: username.clone(),
-                },
-                target,
-                ticket_id,
-                crate::common::PROTOCOL_NAME,
-            )?)
-            .map(|authorization| RequestTarget {
-                authorization,
-                remember: false,
-            }),
-        );
+        return Ok(is_http_authorization(TargetAuthorization::new(
+            AuthStateUserInfo {
+                id: *user_id,
+                username: username.clone(),
+            },
+            target,
+            crate::common::PROTOCOL_NAME,
+            *ticket_id,
+        ))
+        .map(|authorization| RequestTarget {
+            authorization,
+            remember: false,
+        }));
     }
 
     let RequestAuthorization::Session(SessionAuthorization::User { .. }) = &ctx.auth else {

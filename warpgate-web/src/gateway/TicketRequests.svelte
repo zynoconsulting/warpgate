@@ -8,7 +8,6 @@
         ModalBody,
         ModalFooter,
     } from '@sveltestrap/sveltestrap'
-    import { api as adminApi } from 'admin/lib/api'
     import AsyncButton from 'common/AsyncButton.svelte'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import {
@@ -64,28 +63,15 @@
         return () => clearInterval(interval)
     })
 
-    // A request that has been activated lives on as its ticket under "Active
-    // tickets"; it's no longer a request. Once that ticket is gone the request
-    // shows again, as history.
-    let openRequests = $derived.by(() => {
-        if (!requests) {
-            return undefined
-        }
-        const activeTicketIds = new Set(tickets?.map(t => t.id))
-        return requests.filter(
-            r => !r.ticketId || !activeTicketIds.has(r.ticketId),
-        )
-    })
-
     const REQUEST_PAGE_SIZE = 25
     let visibleRequests = $derived.by(() => {
-        if (!openRequests) {
+        if (!requests) {
             return []
         }
         if (showAllRequests) {
-            return openRequests
+            return requests
         }
-        return openRequests.slice(0, REQUEST_PAGE_SIZE)
+        return requests.slice(0, REQUEST_PAGE_SIZE)
     })
 
     let selectedTarget = $state(paramTarget ?? '')
@@ -145,9 +131,6 @@
 
     let descriptionRequired = $derived(
         $serverInfo?.ticketRequireDescription ?? false,
-    )
-    let canManageTicketRequests = $derived(
-        $serverInfo?.adminPermissions?.ticketRequestsManage ?? false,
     )
     let descriptionMissing = $derived(
         descriptionRequired && !description.trim(),
@@ -214,21 +197,6 @@
         lastSecret = undefined
         lastTarget = undefined
         descriptionTouched = false
-    }
-
-    async function approveRequest(request: TicketRequestModel) {
-        error = undefined
-        success = undefined
-        lastSecret = undefined
-        lastTarget = undefined
-        try {
-            await adminApi.approveTicketRequest({ id: request.id })
-            success = 'Ticket request approved. You can now activate it.'
-            await load()
-        } catch (err) {
-            error = await stringifyError(err)
-            throw err
-        }
     }
 
     async function activateRequest(request: TicketRequestModel) {
@@ -407,9 +375,9 @@
         </ModalFooter>
     </Modal>
 
-    {#if openRequests}
+    {#if requests}
         <h4 class="mt-4">My requests</h4>
-        {#if openRequests.length}
+        {#if requests.length}
             <div class="list-group list-group-flush mb-4">
                 {#each visibleRequests as request (request.id)}
                     <div class="list-group-item gap-3">
@@ -433,15 +401,8 @@
                                 >
                             {/if}
                         </div>
-                        {#if request.status === TicketRequestStatus.Pending && canManageTicketRequests}
-                            <AsyncButton
-                                color="success"
-                                click={() => approveRequest(request)}
-                            >
-                                Approve
-                            </AsyncButton>
-                        {/if}
-                        {#if request.status === TicketRequestStatus.Approved && !request.ticketId}
+                        {#if request.status === TicketRequestStatus.Approved &&
+                            !request.ticketId}
                             <AsyncButton
                                 color="success"
                                 click={() => activateRequest(request)}
@@ -455,9 +416,9 @@
                     </div>
                 {/each}
             </div>
-            {#if !showAllRequests && openRequests.length > REQUEST_PAGE_SIZE}
+            {#if !showAllRequests && requests.length > REQUEST_PAGE_SIZE}
                 <Button color="link" onclick={() => (showAllRequests = true)}>
-                    Show all {openRequests.length} requests
+                    Show all {requests.length} requests
                 </Button>
             {/if}
         {:else}

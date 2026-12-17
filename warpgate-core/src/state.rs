@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,17 +10,20 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, broadcast, watch};
-use tokio_util::sync::DropGuard;
+use tokio::sync::{Mutex, broadcast};
+use tokio::time::Instant;
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
-use warpgate_common::{NodeId, Protocol, Target, UserId, UserSessionId, WarpgateError};
+use warpgate_common::helpers::net::PreAuth;
+use warpgate_common::{
+    NodeId, PostQuantumPolicy, Protocol, Target, TargetSessionId, UserId, UserSessionId,
+    WarpgateError,
+};
 use warpgate_db_entities::{SessionApprovalRequest, TargetSession, UserSession};
 
-use crate::access_watch::{self, AccessGrant, AccessWatchSettings};
 use crate::rate_limiting::{RateLimiterRegistry, RateLimiterStackHandle};
-use crate::{SessionHandle, WarpgateServerHandle};
+use crate::{CachedParameter, SessionHandle, WarpgateServerHandle};
 
 pub struct State {
     pub user_sessions: HashMap<UserSessionId, Arc<Mutex<UserSessionState>>>,
@@ -28,13 +31,7 @@ pub struct State {
     node_id: NodeId,
     rate_limiter_registry: Arc<Mutex<RateLimiterRegistry>>,
     change_sender: broadcast::Sender<()>,
-    /// Nudges every access watcher (see [`crate::access_watch`]) to re-check
-    /// its grant immediately instead of waiting out its interval — sent on a
-    /// ticket revoke so a session ends promptly rather than up to
-    /// `access_watch_interval` late.
-    access_watch_nudges: Arc<watch::Sender<u64>>,
-    access_watch_interval: Duration,
-    access_watch_unconfirmed_limit: Duration,
+    post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
 }
 
 impl State {
@@ -42,49 +39,17 @@ impl State {
         db: &DatabaseConnection,
         rate_limiter_registry: &Arc<Mutex<RateLimiterRegistry>>,
         node_id: NodeId,
+        post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
     ) -> Arc<Mutex<Self>> {
         let sender = broadcast::channel(2).0;
-        let (access_watch_interval, access_watch_unconfirmed_limit) =
-            access_watch::default_timing();
         Arc::new(Mutex::new(Self {
             user_sessions: HashMap::new(),
             db: db.clone(),
             node_id,
             rate_limiter_registry: rate_limiter_registry.clone(),
             change_sender: sender,
-            access_watch_nudges: Arc::new(watch::channel(0u64).0),
-            access_watch_interval,
-            access_watch_unconfirmed_limit,
+            post_quantum_policy,
         }))
-    }
-
-    /// Wakes every access watcher on this node so it re-checks its grant now
-    /// instead of on its next poll. Called when a ticket is deleted, so a
-    /// revoke closes its sessions promptly rather than up to one interval
-    /// late.
-    pub fn nudge_access_watchers(&self) {
-        self.access_watch_nudges
-            .send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// The sender behind [`Self::nudge_access_watchers`], for a caller (the
-    /// cluster-notification bridge task) that fires it often and would
-    /// otherwise have to lock the whole `State` just to reach it. Grab this
-    /// once at startup rather than re-locking `State` on every notification.
-    pub fn access_watch_sender(&self) -> Arc<watch::Sender<u64>> {
-        self.access_watch_nudges.clone()
-    }
-
-    /// Speeds up access-watch polling for a test, so it does not have to wait
-    /// out the production interval.
-    #[cfg(test)]
-    pub(crate) fn set_access_watch_timing(
-        &mut self,
-        interval: Duration,
-        unconfirmed_limit: Duration,
-    ) {
-        self.access_watch_interval = interval;
-        self.access_watch_unconfirmed_limit = unconfirmed_limit;
     }
 
     /// Registers a session with no owning node: it is a DB record any node
@@ -97,7 +62,7 @@ impl State {
         protocol: Protocol,
         state: UserSessionStateInit,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-        Self::register_user_session_in(this, protocol, false, state).await
+        Self::register_user_session_in(this, protocol, false, state, None).await
     }
 
     /// Registers a session bound to this node: it is kept alive by this
@@ -108,7 +73,7 @@ impl State {
         protocol: Protocol,
         state: UserSessionStateInit,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
-        Self::register_user_session_in(this, protocol, true, state).await
+        Self::register_user_session_in(this, protocol, true, state, None).await
     }
 
     async fn register_user_session_in(
@@ -116,6 +81,7 @@ impl State {
         protocol: Protocol,
         node_owned: bool,
         state: UserSessionStateInit,
+        pre_auth: Option<PreAuth>,
     ) -> Result<Arc<Mutex<WarpgateServerHandle>>, WarpgateError> {
         let mut self_ = this.lock().await;
         let id = UserSessionId(Uuid::new_v4());
@@ -130,6 +96,7 @@ impl State {
         let state = Arc::new(Mutex::new(UserSessionState::new(
             state,
             self_.change_sender.clone(),
+            pre_auth,
         )));
 
         {
@@ -161,6 +128,9 @@ impl State {
     /// session rate limiters in one step, so a raw-TCP protocol cannot serve
     /// an unlimited stream by forgetting the wrap.
     ///
+    /// `pre_auth` is the connection's unauthenticated phase. It ends when the
+    /// session accepts a credential or gets an identity.
+    ///
     /// The session is necessarily connection-bound: it is this socket, and it
     /// ends with it — which is also every raw-TCP protocol's default.
     pub async fn register_user_session_with_stream<S>(
@@ -168,6 +138,7 @@ impl State {
         protocol: Protocol,
         state: UserSessionStateInit,
         stream: S,
+        pre_auth: PreAuth,
     ) -> Result<
         (
             Arc<Mutex<WarpgateServerHandle>>,
@@ -178,7 +149,8 @@ impl State {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let handle = Self::register_node_local_user_session(this, protocol, state).await?;
+        let handle =
+            Self::register_user_session_in(this, protocol, true, state, Some(pre_auth)).await?;
         let wrapped = handle.lock().await.wrap_stream(stream).await?;
         Ok((handle, wrapped))
     }
@@ -197,6 +169,7 @@ impl State {
         let state = Arc::new(Mutex::new(UserSessionState::new(
             state,
             self_.change_sender.clone(),
+            None,
         )));
         self_.install_user_session(this, id, state, protocol, false)
     }
@@ -211,11 +184,6 @@ impl State {
     ) -> Arc<Mutex<WarpgateServerHandle>> {
         self.user_sessions.insert(id, state.clone());
         let _ = self.change_sender.send(());
-        let access_watch = AccessWatchSettings {
-            interval: self.access_watch_interval,
-            unconfirmed_limit: self.access_watch_unconfirmed_limit,
-            nudges: self.access_watch_nudges.subscribe(),
-        };
         Arc::new(Mutex::new(WarpgateServerHandle::new(
             id,
             self.db.clone(),
@@ -225,7 +193,7 @@ impl State {
             protocol,
             node_owned,
             self.node_id,
-            access_watch,
+            self.post_quantum_policy.clone(),
         )))
     }
 
@@ -301,7 +269,9 @@ impl State {
         // ending anything, and ending the row is the whole point of the call.
         self.user_sessions.remove(&id);
 
-        if let Err(error) = UserSession::mark_ended_including_target_sessions(&self.db, id).await {
+        if let Err(error) =
+            crate::user_sessions::mark_ended_including_target_sessions(&self.db, id).await
+        {
             error!(%error, %id, "Could not end user session in the DB");
         }
 
@@ -327,39 +297,10 @@ impl SharedSessionHandle {
             Err(error) => error!(%error, "Could not lock session close handle"),
         }
     }
-
-    /// A weak view for a task that must not keep the underlying handle (and
-    /// whatever it owns — e.g. a protocol's `abort_tx`) alive by itself. An
-    /// access watcher holds this instead of a [`SharedSessionHandle`]: once
-    /// every real owner is gone the handle drops and tears down promptly,
-    /// rather than lingering until the watcher's grant also goes dead.
-    pub(crate) fn downgrade(&self) -> WeakSessionHandle {
-        WeakSessionHandle {
-            inner: Arc::downgrade(&self.inner),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct WeakSessionHandle {
-    inner: Weak<std::sync::Mutex<Box<dyn SessionHandle + Send + Sync>>>,
-}
-
-impl WeakSessionHandle {
-    /// Closes the session if it still exists. A handle that is already gone
-    /// (torn down through some other path) is not an error to observe here.
-    pub(crate) fn close(&self) {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        match inner.lock() {
-            Ok(mut handle) => handle.close(),
-            Err(error) => error!(%error, "Could not lock session close handle"),
-        }
-    }
 }
 
 pub struct UserSessionState {
+    active_ticket: Option<Uuid>,
     pub remote_address: Option<SocketAddr>,
     pub user_info: Option<AuthStateUserInfo>,
     pub handle: SharedSessionHandle,
@@ -369,11 +310,9 @@ pub struct UserSessionState {
     pub target: Option<Target>,
     change_sender: broadcast::Sender<()>,
     pub rate_limiter_handles: Vec<RateLimiterStackHandle>,
-    /// One [`access_watch::watch`] task per distinct grant admitted under in
-    /// this node-local session state. Dropping the guard cancels the
-    /// watcher; the whole map drops with this state, so no watcher outlives
-    /// the session it watches.
-    pub(crate) access_watches: HashMap<AccessGrant, DropGuard>,
+    /// The connection's unauthenticated phase. `None` for sessions that are not
+    /// a single connection
+    pre_auth: Option<PreAuth>,
 }
 
 // not Condition because it matches both against DB and active session list
@@ -407,7 +346,7 @@ impl SessionsFilter {
     }
 
     pub async fn revoke(&self, db: &DatabaseConnection) -> Result<(), WarpgateError> {
-        UserSession::revoke_open_matching(db, self.condition()).await?;
+        crate::user_sessions::revoke_open_matching(db, self.condition()).await?;
         Ok(())
     }
 }
@@ -418,16 +357,99 @@ pub struct UserSessionStateInit {
 }
 
 impl UserSessionState {
-    fn new(init: UserSessionStateInit, change_sender: broadcast::Sender<()>) -> Self {
+    fn new(
+        init: UserSessionStateInit,
+        change_sender: broadcast::Sender<()>,
+        pre_auth: Option<PreAuth>,
+    ) -> Self {
         Self {
             remote_address: init.remote_address,
+            active_ticket: None,
             user_info: None,
             handle: SharedSessionHandle::new(init.handle),
             target: None,
             change_sender,
             rate_limiter_handles: vec![],
-            access_watches: HashMap::new(),
+            pre_auth,
         }
+    }
+
+    /// Native closure persists the ended session before notifying peers. A
+    /// local connection can miss that notification, so also verify its stored
+    /// session while the grant is active. Enforce its known deadline even when
+    /// the database is unavailable.
+    pub(crate) async fn watch_ticket(
+        state: &Arc<Mutex<Self>>,
+        db: DatabaseConnection,
+        target_session: TargetSessionId,
+        ticket: Uuid,
+        expires: Option<OffsetDateTime>,
+    ) {
+        {
+            let mut state = state.lock().await;
+            if state.active_ticket == Some(ticket) {
+                return;
+            }
+            state.active_ticket = Some(ticket);
+        }
+        let state = Arc::downgrade(state);
+        tokio::spawn(async move {
+            const POLL: Duration = Duration::from_secs(5);
+            const MAX_UNCONFIRMED: Duration = Duration::from_secs(15);
+
+            let mut confirmed = Instant::now();
+            loop {
+                let until_expiry = || {
+                    expires.map_or(POLL, |deadline| {
+                        (deadline - OffsetDateTime::now_utc())
+                            .max(time::Duration::ZERO)
+                            .unsigned_abs()
+                    })
+                };
+                let until_unconfirmed = || MAX_UNCONFIRMED.saturating_sub(confirmed.elapsed());
+                tokio::time::sleep(POLL.min(until_expiry()).min(until_unconfirmed())).await;
+                let Some(state) = state.upgrade() else {
+                    break;
+                };
+
+                let expired =
+                    || expires.is_some_and(|deadline| deadline <= OffsetDateTime::now_utc());
+                if !expired() {
+                    let timeout = POLL.min(until_expiry()).min(until_unconfirmed());
+                    let result = tokio::time::timeout(
+                        timeout,
+                        TargetSession::Entity::find_by_id(target_session).one(&db),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(Some(row)))
+                            if row.ended.is_none() && row.ticket_id == Some(ticket) =>
+                        {
+                            confirmed = Instant::now();
+                            if !expired() {
+                                continue;
+                            }
+                        }
+                        Err(_) | Ok(Err(_))
+                            if !expired() && confirmed.elapsed() < MAX_UNCONFIRMED =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let state = state.lock().await;
+                if state.active_ticket == Some(ticket) {
+                    state.handle.close();
+                }
+                break;
+            }
+        });
+    }
+
+    pub(crate) const fn pre_auth(&self) -> Option<&PreAuth> {
+        self.pre_auth.as_ref()
     }
 
     pub fn emit_change(&self) {
@@ -437,22 +459,56 @@ impl UserSessionState {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use sea_orm::ActiveValue::Set;
     use sea_orm::{ColumnTrait, Database, PaginatorTrait, QueryFilter};
     use warpgate_common::{
         TargetHTTPOptions, TargetId, TargetOptions, TargetSessionId, Tls, UserSessionId,
     };
+    use warpgate_db_entities::Parameters;
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_migrations::migrate_database;
+    use warpgate_tls::TlsCryptoLevel;
 
     use super::*;
+    use crate::TargetSessionStart;
 
     struct TestHandle;
 
     impl SessionHandle for TestHandle {
         fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn observed_ticket_deadline_closes_a_session_with_no_database_connection() {
+        struct CloseSignal(tokio_util::sync::CancellationToken);
+
+        impl SessionHandle for CloseSignal {
+            fn close(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.clone().close().await.unwrap();
+        let closed = tokio_util::sync::CancellationToken::new();
+        let state = Arc::new(Mutex::new(UserSessionState::new(
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CloseSignal(closed.clone())),
+            },
+            broadcast::channel(2).0,
+            None,
+        )));
+        UserSessionState::watch_ticket(
+            &state,
+            db,
+            TargetSessionId(Uuid::new_v4()),
+            Uuid::new_v4(),
+            Some(OffsetDateTime::now_utc() + time::Duration::milliseconds(50)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), closed.cancelled())
+            .await
+            .unwrap();
     }
 
     fn target() -> Target {
@@ -498,9 +554,75 @@ mod tests {
         db
     }
 
+    /// Reads the stored policy on every access
+    fn stored_policy(db: &DatabaseConnection) -> Arc<CachedParameter<PostQuantumPolicy>> {
+        Arc::new(CachedParameter::every(
+            std::time::Duration::ZERO,
+            db.clone(),
+            |db| Box::pin(Parameters::Entity::post_quantum_policy(db)),
+        ))
+    }
+
     fn test_state(db: &DatabaseConnection) -> Arc<Mutex<State>> {
         let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
-        State::new(db, &rate_limiters, NodeId(Uuid::new_v4()))
+        State::new(
+            db,
+            &rate_limiters,
+            NodeId(Uuid::new_v4()),
+            stored_policy(db),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_policy_set_after_the_authorization_applies_at_admission() {
+        use sea_orm::ActiveValue::Set;
+
+        let db = test_db().await;
+        let state = test_state(&db);
+        let parent = State::register_nonlocal_user_session(
+            &state,
+            Protocol::Http,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(TestHandle),
+            },
+        )
+        .await
+        .unwrap();
+        let authorization = crate::TargetAuthorization::new(
+            AuthStateUserInfo {
+                id: UserId(Uuid::new_v4()),
+                username: "alice".into(),
+            },
+            target(),
+            Protocol::Http,
+            None,
+        )
+        .narrow::<TargetHTTPOptions>()
+        .unwrap();
+
+        let mut parameters: Parameters::ActiveModel =
+            Parameters::Entity::get(&db).await.unwrap().into();
+        parameters.post_quantum_only_targets = Set([Protocol::Http].into_iter().collect());
+        parameters.update(&db).await.unwrap();
+
+        let started = parent
+            .lock()
+            .await
+            .start_target_session(authorization)
+            .await
+            .unwrap();
+        let TargetSessionStart::Started(admitted) = started else {
+            panic!("the target needs no approval");
+        };
+        assert_eq!(
+            admitted.options().tls.crypto_level,
+            TlsCryptoLevel::PostQuantumOnly
+        );
+        assert_eq!(
+            admitted.target().options,
+            TargetOptions::Http(admitted.options().clone())
+        );
     }
 
     /// A revoked login must not keep serving: an administrative close ends the
@@ -533,24 +655,25 @@ mod tests {
         let parent_id = parent.lock().await.user_session_id();
 
         // Closed elsewhere in the cluster: only the row changes here.
-        UserSession::mark_ended_including_target_sessions(&db, parent_id)
+        crate::user_sessions::mark_ended_including_target_sessions(&db, parent_id)
             .await
             .unwrap();
 
         let refused = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info,
                 target(),
                 Protocol::Http,
+                None,
             ))
             .await;
         assert!(matches!(refused, Err(WarpgateError::UserSessionEnded)));
     }
 
-    /// Closing by user must reach exactly that user's live connections: a
-    /// deleted account keeps no open handle, and nobody else's is touched.
+    /// Whichever of opening a target session and ending its user session wins,
+    /// no target session is left open under the ended user session.
     #[tokio::test]
     async fn target_open_racing_session_end_cannot_leave_an_open_access() {
         let db = test_db().await;
@@ -585,9 +708,8 @@ mod tests {
             &access_target,
             None,
             None,
-            &user_info,
         );
-        let ending = UserSession::mark_ended_including_target_sessions(&db, parent_id);
+        let ending = crate::user_sessions::mark_ended_including_target_sessions(&db, parent_id);
         let (opened, ended) = tokio::join!(opening, ending);
 
         ended.unwrap();
@@ -634,10 +756,11 @@ mod tests {
         let target_session_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info,
                 target(),
                 Protocol::Ssh,
+                None,
             ))
             .await
             .unwrap()
@@ -693,10 +816,11 @@ mod tests {
         let first_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info.clone(),
                 target.clone(),
                 Protocol::Http,
+                None,
             ))
             .await
             .unwrap()
@@ -705,10 +829,11 @@ mod tests {
         let second_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info.clone(),
                 target.clone(),
                 Protocol::Http,
+                None,
             ))
             .await
             .unwrap()
@@ -727,10 +852,11 @@ mod tests {
         let other_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info,
                 other_target,
                 Protocol::Http,
+                None,
             ))
             .await
             .unwrap()
@@ -775,10 +901,11 @@ mod tests {
         let first_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info.clone(),
                 target.clone(),
                 Protocol::Http,
+                None,
             ))
             .await
             .unwrap()
@@ -798,10 +925,11 @@ mod tests {
         let adopted_id = adopted
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info,
                 target,
                 Protocol::Http,
+                None,
             ))
             .await
             .unwrap()
@@ -908,7 +1036,7 @@ mod tests {
         KubernetesSession::claim(&db, "ended", ended, now, None)
             .await
             .unwrap();
-        UserSession::mark_ended_including_target_sessions(&db, ended)
+        crate::user_sessions::mark_ended_including_target_sessions(&db, ended)
             .await
             .unwrap();
 
@@ -945,10 +1073,11 @@ mod tests {
         };
         let target = target();
         let authorization = || {
-            crate::TargetAuthorization::for_test(
+            crate::TargetAuthorization::new(
                 user_info.clone(),
                 target.clone(),
                 Protocol::Kubernetes,
+                None,
             )
         };
 
@@ -1005,8 +1134,18 @@ mod tests {
     async fn nodes_racing_a_shared_target_session_adopt_one_row() {
         let db = test_db().await;
         let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
-        let first_state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()));
-        let second_state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()));
+        let first_state = State::new(
+            &db,
+            &rate_limiters,
+            NodeId(Uuid::new_v4()),
+            stored_policy(&db),
+        );
+        let second_state = State::new(
+            &db,
+            &rate_limiters,
+            NodeId(Uuid::new_v4()),
+            stored_policy(&db),
+        );
         let first_parent = State::register_nonlocal_user_session(
             &first_state,
             Protocol::Http,
@@ -1039,10 +1178,14 @@ mod tests {
         )
         .await;
         let target = target();
-        let first_authorization =
-            crate::TargetAuthorization::for_test(user_info.clone(), target.clone(), Protocol::Http);
+        let first_authorization = crate::TargetAuthorization::new(
+            user_info.clone(),
+            target.clone(),
+            Protocol::Http,
+            None,
+        );
         let second_authorization =
-            crate::TargetAuthorization::for_test(user_info, target, Protocol::Http);
+            crate::TargetAuthorization::new(user_info, target, Protocol::Http, None);
 
         let first = async {
             first_parent
@@ -1087,7 +1230,7 @@ mod tests {
         let db = test_db().await;
         let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
         let node_id = NodeId(Uuid::new_v4());
-        let state = State::new(&db, &rate_limiters, node_id);
+        let state = State::new(&db, &rate_limiters, node_id, stored_policy(&db));
 
         let init = || UserSessionStateInit {
             remote_address: None,
@@ -1148,10 +1291,11 @@ mod tests {
             parent
                 .lock()
                 .await
-                .start_target_session(crate::TargetAuthorization::for_test(
+                .start_target_session(crate::TargetAuthorization::new(
                     wrong_user,
                     target.clone(),
                     Protocol::Ssh,
+                    None,
                 ))
                 .await
                 .is_err()
@@ -1160,10 +1304,11 @@ mod tests {
             parent
                 .lock()
                 .await
-                .start_target_session(crate::TargetAuthorization::for_test(
+                .start_target_session(crate::TargetAuthorization::new(
                     user_info.clone(),
                     target.clone(),
                     Protocol::Http,
+                    None,
                 ))
                 .await
                 .is_err()
@@ -1171,10 +1316,11 @@ mod tests {
         let admitted = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info.clone(),
                 target.clone(),
                 Protocol::Ssh,
+                None,
             ))
             .await
             .unwrap()
@@ -1197,579 +1343,16 @@ mod tests {
         let again_id = parent
             .lock()
             .await
-            .start_target_session(crate::TargetAuthorization::for_test(
+            .start_target_session(crate::TargetAuthorization::new(
                 user_info,
                 target,
                 Protocol::Ssh,
+                None,
             ))
             .await
             .unwrap()
             .started()
             .id();
         assert_eq!(again_id, target_session_id);
-    }
-
-    /// A [`SessionHandle`] that counts its `close()` calls instead of acting
-    /// on them, so a test can observe whether — and how many times — the
-    /// access watcher closed the session.
-    #[derive(Clone, Default)]
-    struct CountingHandle(Arc<AtomicUsize>);
-
-    impl SessionHandle for CountingHandle {
-        fn close(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Inserts a user, the given (ungated) HTTP target, and a ticket binding
-    /// them — modeled on `approvals::tests::ticket_with_uses`, but returning
-    /// what a [`crate::TargetAuthorization::for_ticket_session`] needs, since
-    /// these tests check admission rather than the approval gate.
-    async fn insert_ticket(
-        db: &DatabaseConnection,
-        access_target: &Target,
-        expiry: Option<OffsetDateTime>,
-        uses_left: Option<i16>,
-    ) -> (AuthStateUserInfo, Uuid) {
-        let user_id = UserId(Uuid::new_v4());
-        warpgate_db_entities::User::Entity::insert(warpgate_db_entities::User::ActiveModel {
-            id: Set(user_id),
-            username: Set("alice".into()),
-            credential_policy: Set(serde_json::Value::Null),
-            description: Set(String::new()),
-            rate_limit_bytes_per_second: Set(None),
-            ldap_server_id: Set(None),
-            ldap_object_uuid: Set(None),
-            allowed_ip_ranges: Set(serde_json::Value::Null),
-            provider: Set(None),
-        })
-        .exec(db)
-        .await
-        .unwrap();
-
-        warpgate_db_entities::Target::Entity::insert(warpgate_db_entities::Target::ActiveModel {
-            id: Set(access_target.id),
-            name: Set(access_target.name.clone()),
-            description: Set(String::new()),
-            kind: Set(warpgate_db_entities::Target::TargetKind::Http),
-            options: Set(serde_json::to_value(&access_target.options).unwrap()),
-            rate_limit_bytes_per_second: Set(None),
-            group_id: Set(None),
-            ticket_max_duration_seconds: Set(None),
-            ticket_requests_disabled: Set(false),
-            ticket_require_approval: Set(false),
-            ticket_max_uses: Set(None),
-            require_approval: Set(false),
-            provider: Set(None),
-        })
-        .exec(db)
-        .await
-        .unwrap();
-
-        let ticket_id = Uuid::new_v4();
-        warpgate_db_entities::Ticket::Entity::insert(warpgate_db_entities::Ticket::ActiveModel {
-            id: Set(ticket_id),
-            secret_hash: Set("hash".into()),
-            user_id: Set(user_id),
-            description: Set(String::new()),
-            target_id: Set(access_target.id),
-            uses_left: Set(uses_left),
-            self_service: Set(false),
-            expiry: Set(expiry),
-            created: Set(OffsetDateTime::now_utc()),
-        })
-        .exec(db)
-        .await
-        .unwrap();
-
-        (
-            AuthStateUserInfo {
-                id: user_id,
-                username: "alice".into(),
-            },
-            ticket_id,
-        )
-    }
-
-    /// A fresh migrated DB plus a `State` with the access-watch poll timing
-    /// sped up, so a test doesn't have to wait out the production interval.
-    async fn state_with_watch_timing(
-        interval: Duration,
-        unconfirmed_limit: Duration,
-    ) -> (DatabaseConnection, Arc<Mutex<State>>) {
-        set_config_migration_values(ConfigMigrationValues::default());
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        migrate_database(&db).await.unwrap();
-        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
-        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()));
-        state
-            .lock()
-            .await
-            .set_access_watch_timing(interval, unconfirmed_limit);
-        (db, state)
-    }
-
-    /// A ticket revoked (or never valid) before admission must refuse the
-    /// session outright — no target session row, no watcher — rather than
-    /// admitting it and relying on the watcher to close it moments later.
-    #[tokio::test]
-    async fn admission_refuses_revoked_ticket_and_opens_no_row() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, None).await;
-        warpgate_db_entities::Ticket::Entity::delete_by_id(ticket_id)
-            .exec(&db)
-            .await
-            .unwrap();
-
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(TestHandle),
-            },
-        )
-        .await
-        .unwrap();
-        let parent_id = parent.lock().await.user_session_id();
-
-        let refused = parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await;
-        assert!(matches!(refused, Err(WarpgateError::TargetAccessRevoked)));
-
-        assert_eq!(
-            TargetSession::Entity::find()
-                .filter(TargetSession::Column::UserSessionId.eq(parent_id))
-                .count(&db)
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            parent
-                .lock()
-                .await
-                .user_session_state()
-                .lock()
-                .await
-                .access_watches
-                .len(),
-            0
-        );
-    }
-
-    /// Same refusal for a ticket that exists but whose own expiry has
-    /// already passed.
-    #[tokio::test]
-    async fn admission_refuses_expired_ticket() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        let past = OffsetDateTime::now_utc() - time::Duration::seconds(60);
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, Some(past), None).await;
-
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(TestHandle),
-            },
-        )
-        .await
-        .unwrap();
-        let parent_id = parent.lock().await.user_session_id();
-
-        let refused = parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await;
-        assert!(matches!(refused, Err(WarpgateError::TargetAccessRevoked)));
-        assert_eq!(
-            TargetSession::Entity::find()
-                .filter(TargetSession::Column::UserSessionId.eq(parent_id))
-                .count(&db)
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    /// Exhausting a ticket's uses must never close a session already
-    /// admitted under it — only block a *new* admission. `uses_left` is
-    /// deliberately not part of the watcher's liveness check.
-    #[tokio::test]
-    async fn exhausted_uses_do_not_close() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_millis(30), Duration::from_millis(90)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, Some(0)).await;
-
-        let closes = Arc::new(AtomicUsize::new(0));
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(CountingHandle(closes.clone())),
-            },
-        )
-        .await
-        .unwrap();
-
-        let admitted = parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await;
-        assert!(admitted.is_ok(), "an exhausted ticket still admits");
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(closes.load(Ordering::SeqCst), 0);
-    }
-
-    /// Deleting a ticket (revoking it) closes the session it authorized, on
-    /// the watcher's next poll.
-    #[tokio::test]
-    async fn deleting_ticket_closes_session() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_millis(50), Duration::from_millis(150)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, None).await;
-
-        let closes = Arc::new(AtomicUsize::new(0));
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(CountingHandle(closes.clone())),
-            },
-        )
-        .await
-        .unwrap();
-        parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap()
-            .started();
-
-        warpgate_db_entities::Ticket::Entity::delete_by_id(ticket_id)
-            .exec(&db)
-            .await
-            .unwrap();
-
-        for _ in 0..50 {
-            if closes.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("session was not closed after its ticket was deleted");
-    }
-
-    /// With a long poll interval, a ticket's own expiry still closes the
-    /// session right on the deadline, not on the next (much later) periodic
-    /// poll — the watcher sleeps to the sooner of the two.
-    #[tokio::test]
-    async fn expiry_closes_at_deadline_not_poll() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        // Long enough that admitting the session (a handful of DB round
-        // trips) can't itself eat into the margin before the deadline on a
-        // slow/loaded CI box.
-        let expiry = OffsetDateTime::now_utc() + time::Duration::seconds(2);
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, Some(expiry), None).await;
-
-        let closes = Arc::new(AtomicUsize::new(0));
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(CountingHandle(closes.clone())),
-            },
-        )
-        .await
-        .unwrap();
-        parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap()
-            .started();
-
-        for _ in 0..250 {
-            if closes.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("session was not closed at its ticket's expiry deadline");
-    }
-
-    /// A revoke nudges every watcher to re-check immediately, so a session
-    /// closes right away even with a poll interval far longer than the test
-    /// itself.
-    #[tokio::test]
-    async fn nudge_rechecks_immediately() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, None).await;
-
-        let closes = Arc::new(AtomicUsize::new(0));
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(CountingHandle(closes.clone())),
-            },
-        )
-        .await
-        .unwrap();
-        parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap()
-            .started();
-
-        warpgate_db_entities::Ticket::Entity::delete_by_id(ticket_id)
-            .exec(&db)
-            .await
-            .unwrap();
-        state.lock().await.nudge_access_watchers();
-
-        for _ in 0..25 {
-            if closes.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("nudged session was not closed within 500ms");
-    }
-
-    /// Repeated admissions under the same grant (another HTTP request,
-    /// another `kubectl` call) must reuse one watcher, not spawn a new one
-    /// each time.
-    #[tokio::test]
-    async fn repeated_admissions_share_one_watcher() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, None).await;
-
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(TestHandle),
-            },
-        )
-        .await
-        .unwrap();
-
-        for _ in 0..2 {
-            parent
-                .lock()
-                .await
-                .start_target_session(
-                    crate::TargetAuthorization::for_ticket_session(
-                        user_info.clone(),
-                        access_target.clone(),
-                        ticket_id,
-                        Protocol::Http,
-                    )
-                    .unwrap(),
-                )
-                .await
-                .unwrap()
-                .started();
-        }
-
-        let session_state = parent.lock().await.user_session_state().clone();
-        assert_eq!(session_state.lock().await.access_watches.len(), 1);
-    }
-
-    /// An authorization with no backing grant (role-based access) starts no
-    /// watcher: nothing revokes it mid-session today.
-    #[tokio::test]
-    async fn non_ticket_admission_starts_no_watcher() {
-        let (_db, state) =
-            state_with_watch_timing(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        let access_target = target();
-        let user_info = AuthStateUserInfo {
-            id: UserId(Uuid::new_v4()),
-            username: "alice".into(),
-        };
-
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(TestHandle),
-            },
-        )
-        .await
-        .unwrap();
-        parent
-            .lock()
-            .await
-            .start_target_session(crate::TargetAuthorization::for_test(
-                user_info,
-                access_target,
-                Protocol::Http,
-            ))
-            .await
-            .unwrap()
-            .started();
-
-        let session_state = parent.lock().await.user_session_state().clone();
-        assert_eq!(session_state.lock().await.access_watches.len(), 0);
-    }
-
-    /// Dropping the last handle of the session (ending it) must stop its
-    /// watcher: after the session and its `UserSessionState` are gone, a
-    /// later revoke-and-nudge must not still land a `close()` — there is
-    /// nothing left to close, and nothing should still be polling to try.
-    #[tokio::test]
-    async fn dropping_session_cancels_watcher() {
-        let (db, state) =
-            state_with_watch_timing(Duration::from_millis(20), Duration::from_millis(60)).await;
-        let access_target = target();
-        let (user_info, ticket_id) = insert_ticket(&db, &access_target, None, None).await;
-
-        let closes = Arc::new(AtomicUsize::new(0));
-        let parent = State::register_nonlocal_user_session(
-            &state,
-            Protocol::Http,
-            UserSessionStateInit {
-                remote_address: None,
-                handle: Box::new(CountingHandle(closes.clone())),
-            },
-        )
-        .await
-        .unwrap();
-        let parent_id = parent.lock().await.user_session_id();
-        parent
-            .lock()
-            .await
-            .start_target_session(
-                crate::TargetAuthorization::for_ticket_session(
-                    user_info,
-                    access_target,
-                    ticket_id,
-                    Protocol::Http,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap()
-            .started();
-
-        // Kept alive independently of `parent`/`UserSessionState`: without
-        // this, `CountingHandle` itself drops the moment they do, and a
-        // watcher that leaked (bug not actually fixed) would call `close()`
-        // on an already-gone `Weak` and silently no-op — this test would
-        // then pass whether or not cancellation actually worked. Holding a
-        // `SharedSessionHandle` clone here doesn't hold `UserSessionState`
-        // itself alive (a separate Arc), so teardown below is unaffected.
-        let _keep_handle_alive = parent
-            .lock()
-            .await
-            .user_session_state()
-            .lock()
-            .await
-            .handle
-            .clone();
-
-        drop(parent);
-
-        // Teardown runs on a spawned task; poll until the node-local state
-        // has been dropped from the map (its only other owner) — i.e. until
-        // nothing should be watching any more. (Not also waiting on the DB
-        // row's `ended` timestamp: that's covered elsewhere and only slows
-        // this test down.)
-        for _ in 0..50 {
-            if !state.lock().await.user_sessions.contains_key(&parent_id) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!state.lock().await.user_sessions.contains_key(&parent_id));
-
-        // If the watcher were somehow still running, this would wake it
-        // immediately instead of waiting out an interval.
-        warpgate_db_entities::Ticket::Entity::delete_by_id(ticket_id)
-            .exec(&db)
-            .await
-            .unwrap();
-        state.lock().await.nudge_access_watchers();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        assert_eq!(closes.load(Ordering::SeqCst), 0);
     }
 }

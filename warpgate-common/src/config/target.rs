@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use poem_openapi::registry::{MetaSchemaRef, Registry};
+use poem_openapi::types::{IsObjectType, ParseError, ParseFromJSON, ParseResult, ToJSON, Type};
 use poem_openapi::{Enum, Object, Union};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use warpgate_tls::TlsMode;
+use warpgate_tls::{TlsCryptoLevel, TlsMode};
 
 use super::defaults::{
     _default_empty_string, _default_empty_vec, _default_mysql_port,
@@ -11,7 +14,58 @@ use super::defaults::{
     _default_ssh_ca_mount, _default_ssh_port, _default_username, _default_vnc_port,
 };
 use crate::secrets::{MaybeSecretRef, SecretRef, StoredSecrets};
-use crate::{Protocol, ProviderId, Secret, SshClientKeyId, StoredSecret, TargetGroupId, TargetId};
+use crate::{
+    PostQuantumPolicy, Protocol, ProviderId, Secret, SshClientKeyId, StoredSecret, TargetGroupId,
+    TargetId,
+};
+
+macro_rules! openapi_object_via {
+    ($domain:ty, $api:ty) => {
+        impl Type for $domain {
+            const IS_REQUIRED: bool = true;
+            type RawValueType = Self;
+            type RawElementValueType = Self;
+
+            fn name() -> Cow<'static, str> {
+                <$api>::name()
+            }
+
+            fn schema_ref() -> MetaSchemaRef {
+                <$api>::schema_ref()
+            }
+
+            fn register(registry: &mut Registry) {
+                <$api>::register(registry);
+            }
+
+            fn as_raw_value(&self) -> Option<&Self::RawValueType> {
+                Some(self)
+            }
+
+            fn raw_element_iter<'a>(
+                &'a self,
+            ) -> Box<dyn Iterator<Item = &'a Self::RawElementValueType> + 'a> {
+                Box::new(std::iter::once(self))
+            }
+        }
+
+        impl IsObjectType for $domain {}
+
+        impl ParseFromJSON for $domain {
+            fn parse_from_json(value: Option<serde_json::Value>) -> ParseResult<Self> {
+                <$api>::parse_from_json(value)
+                    .map(Into::into)
+                    .map_err(ParseError::propagate)
+            }
+        }
+
+        impl ToJSON for $domain {
+            fn to_json(&self) -> Option<serde_json::Value> {
+                <$api>::from(self.clone()).to_json()
+            }
+        }
+    };
+}
 
 pub const KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS: u32 = 5 * 60;
 pub const KUBERNETES_EPHEMERAL_CERTIFICATE_MIN_VALIDITY_SECONDS: u32 = 60;
@@ -33,23 +87,100 @@ impl Default for KubernetesTargetCertificateAuth {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(
+    from = "SerializedTargetSSHOptions",
+    into = "SerializedTargetSSHOptions"
+)]
 pub struct TargetSSHOptions {
     pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub crypto_level: SshCryptoLevel,
+    pub auth: SSHTargetAuth,
+    pub jump_host: Option<TargetId>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
+pub enum SshCryptoLevel {
+    /// Adds SHA-1 key exchanges and MACs, CBC ciphers, 3DES, DSA and RSA-SHA1
+    #[serde(rename = "allow_legacy")]
+    AllowLegacy,
+    /// Current secure algorithms
+    #[serde(rename = "modern")]
+    #[default]
+    Modern,
+    /// Only post-quantum hybrid key exchanges
+    #[serde(rename = "post_quantum_only")]
+    PostQuantumOnly,
+}
+
+// How `TargetSSHOptions` is read and written everywhere: the admin API, stored
+// rows and GitOps resource files. It carries the boolean that `crypto_level`
+// superseded, so that all three keep accepting it under one rule. The boolean
+// and this struct go away in v0.32.
+// Not a doc comment: poem and schemars would copy one into the schemas.
+#[derive(Deserialize, Serialize, Object, JsonSchema)]
+#[oai(rename = "TargetSSHOptions")]
+#[schemars(rename = "TargetSSHOptions")]
+struct SerializedTargetSSHOptions {
+    host: String,
     #[serde(default = "_default_ssh_port")]
     #[oai(validator(minimum(value = "1")))]
     #[schemars(range(min = 1))]
-    pub port: u16,
+    port: u16,
     #[serde(default = "_default_username")]
-    pub username: String,
+    username: String,
+    /// Deprecated, to be removed in v0.32: use `crypto_level`. Ignored when
+    /// `crypto_level` is set.
     #[serde(default)]
-    pub allow_insecure_algos: bool,
+    #[oai(deprecated)]
+    #[schemars(extend("deprecated" = true))]
+    allow_insecure_algos: bool,
+    // No doc comment: a description wraps the enum reference in allOf, which
+    // typescript-fetch misgenerates.
     #[serde(default)]
-    pub auth: SSHTargetAuth,
+    crypto_level: Option<SshCryptoLevel>,
+    #[serde(default)]
+    auth: SSHTargetAuth,
     #[serde(default)]
     #[schemars(with = "Option<String>")]
-    pub jump_host: Option<TargetId>,
+    jump_host: Option<TargetId>,
 }
+
+impl From<SerializedTargetSSHOptions> for TargetSSHOptions {
+    fn from(serialized: SerializedTargetSSHOptions) -> Self {
+        let from_boolean = if serialized.allow_insecure_algos {
+            SshCryptoLevel::AllowLegacy
+        } else {
+            SshCryptoLevel::Modern
+        };
+        Self {
+            host: serialized.host,
+            port: serialized.port,
+            username: serialized.username,
+            crypto_level: serialized.crypto_level.unwrap_or(from_boolean),
+            auth: serialized.auth,
+            jump_host: serialized.jump_host,
+        }
+    }
+}
+
+impl From<TargetSSHOptions> for SerializedTargetSSHOptions {
+    fn from(options: TargetSSHOptions) -> Self {
+        Self {
+            host: options.host,
+            port: options.port,
+            username: options.username,
+            allow_insecure_algos: options.crypto_level == SshCryptoLevel::AllowLegacy,
+            crypto_level: Some(options.crypto_level),
+            auth: options.auth,
+            jump_host: options.jump_host,
+        }
+    }
+}
+
+openapi_object_via!(TargetSSHOptions, SerializedTargetSSHOptions);
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Union, JsonSchema)]
 #[serde(tag = "kind")]
@@ -139,12 +270,46 @@ pub struct TargetHTTPOptions {
 // key inside a present one. Spelling the two separately is how `verify` came to
 // mean `false` for an omitted block and `true` for an empty one. Kept as a plain
 // comment: a doc comment here would surface in the OpenAPI schema.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
 #[serde(default)]
 pub struct Tls {
     pub mode: TlsMode,
     pub verify: bool,
+    pub crypto_level: TlsCryptoLevel,
 }
+
+// The API form of `Tls`. A request may omit `crypto_level`. The field is an `Option` and not
+// `#[oai(default)]`: a default wraps the enum reference in `allOf`, which client generators mistype
+#[derive(Object)]
+#[oai(rename = "Tls")]
+struct ApiTls {
+    mode: TlsMode,
+    verify: bool,
+    // To be required in 0.32.
+    crypto_level: Option<TlsCryptoLevel>,
+}
+
+impl From<ApiTls> for Tls {
+    fn from(tls: ApiTls) -> Self {
+        Self {
+            mode: tls.mode,
+            verify: tls.verify,
+            crypto_level: tls.crypto_level.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<Tls> for ApiTls {
+    fn from(tls: Tls) -> Self {
+        Self {
+            mode: tls.mode,
+            verify: tls.verify,
+            crypto_level: Some(tls.crypto_level),
+        }
+    }
+}
+
+openapi_object_via!(Tls, ApiTls);
 
 impl Default for Tls {
     fn default() -> Self {
@@ -153,6 +318,7 @@ impl Default for Tls {
             // A target that says nothing about certificate checking is not
             // asking for it to be off.
             verify: true,
+            crypto_level: TlsCryptoLevel::default(),
         }
     }
 }
@@ -318,6 +484,7 @@ pub struct TargetRdpOptions {
     /// or a KDC proxy `https://` URL. When set, CredSSP negotiates Kerberos (falling
     /// back to NTLM), which accounts barred from NTLM (Protected Users) require.
     /// The target host must then be a name matching its `TERMSRV/` SPN, not an IP.
+    /// A post-quantum only crypto level refuses every KDC except an `https://` proxy.
     #[serde(default)]
     #[oai(validator(max_length = 2048, pattern = r"^$|^(tcp|udp|https?)://.+"))]
     #[schemars(length(max = 2048), pattern(r"^$|^(tcp|udp|https?)://.+"))]
@@ -344,6 +511,10 @@ pub struct TargetRdpOptions {
     // description wraps the enum in allOf, which typescript-fetch misgenerates.
     #[serde(default)]
     pub tls_security: RdpTlsSecurity,
+
+    // `None` is `Normal`
+    #[serde(default)]
+    pub crypto_level: Option<TlsCryptoLevel>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
@@ -381,7 +552,7 @@ impl Default for RdpTargetAuth {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
 pub struct TargetKubernetesOptions {
     #[serde(default = "_default_empty_string")]
     pub cluster_url: String,
@@ -391,6 +562,62 @@ pub struct TargetKubernetesOptions {
 
     #[serde(default)]
     pub auth: KubernetesTargetAuth,
+
+    // What reaches the cluster as `Impersonate-*` headers. Plain comment: a
+    // field description wraps the enum in allOf, which typescript-fetch
+    // misgenerates.
+    #[serde(default)]
+    pub impersonation: KubernetesImpersonation,
+}
+
+// Older admin API clients omit impersonation. Resolve the same default as
+// persisted targets while keeping the enum reference intact for client generation.
+#[derive(Object)]
+#[oai(rename = "TargetKubernetesOptions")]
+struct ApiTargetKubernetesOptions {
+    cluster_url: String,
+    tls: Tls,
+    auth: KubernetesTargetAuth,
+    impersonation: Option<KubernetesImpersonation>,
+}
+
+impl From<ApiTargetKubernetesOptions> for TargetKubernetesOptions {
+    fn from(options: ApiTargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: options.impersonation.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<TargetKubernetesOptions> for ApiTargetKubernetesOptions {
+    fn from(options: TargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: Some(options.impersonation),
+        }
+    }
+}
+
+openapi_object_via!(TargetKubernetesOptions, ApiTargetKubernetesOptions);
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
+pub enum KubernetesImpersonation {
+    /// Client-supplied impersonation headers are dropped
+    #[serde(rename = "off")]
+    #[default]
+    Off,
+    /// Client-supplied impersonation headers are forwarded as-is
+    #[serde(rename = "allow_all")]
+    AllowAll,
+    /// `Impersonate-User` is set to the Warpgate username; client-supplied
+    /// impersonation headers are dropped
+    #[serde(rename = "warpgate_username")]
+    WarpgateUsername,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Union, JsonSchema)]
@@ -543,6 +770,40 @@ pub enum TargetOptions {
 }
 
 impl TargetOptions {
+    /// Resolve global policy overrides before using these options for a real connection.
+    #[must_use]
+    pub fn for_connection(mut self, policy: &PostQuantumPolicy) -> Self {
+        let required = policy.targets.contains(self.protocol());
+        match &mut self {
+            Self::Ssh(options) => {
+                if required {
+                    options.crypto_level = SshCryptoLevel::PostQuantumOnly;
+                }
+            }
+            Self::Http(TargetHTTPOptions { tls, .. })
+            | Self::Kubernetes(TargetKubernetesOptions { tls, .. })
+            | Self::MySql(TargetMySqlOptions { tls, .. })
+            | Self::Postgres(TargetPostgresOptions { tls, .. }) => {
+                if required {
+                    tls.crypto_level = TlsCryptoLevel::PostQuantumOnly;
+                }
+                if tls.crypto_level == TlsCryptoLevel::PostQuantumOnly {
+                    tls.mode = TlsMode::Required;
+                }
+            }
+            Self::Rdp(options) => {
+                if required {
+                    options.crypto_level = Some(TlsCryptoLevel::PostQuantumOnly);
+                }
+                if options.crypto_level == Some(TlsCryptoLevel::PostQuantumOnly) {
+                    options.tls_security = RdpTlsSecurity::Tls12;
+                }
+            }
+            Self::Vnc(_) => {}
+        }
+        self
+    }
+
     /// Every external secret reference among the credentials
     pub fn secret_references(&self) -> Vec<SecretRef> {
         self.clone()
@@ -552,15 +813,15 @@ impl TargetOptions {
             .collect()
     }
 
-    pub fn protocol(&self) -> Protocol {
+    pub const fn protocol(&self) -> Protocol {
         match self {
-            TargetOptions::Ssh(_) => Protocol::Ssh,
-            TargetOptions::Http(_) => Protocol::Http,
-            TargetOptions::Kubernetes(_) => Protocol::Kubernetes,
-            TargetOptions::MySql(_) => Protocol::MySql,
-            TargetOptions::Postgres(_) => Protocol::Postgres,
-            TargetOptions::Vnc(_) => Protocol::Vnc,
-            TargetOptions::Rdp(_) => Protocol::Rdp,
+            Self::Ssh(_) => Protocol::Ssh,
+            Self::Http(_) => Protocol::Http,
+            Self::Kubernetes(_) => Protocol::Kubernetes,
+            Self::MySql(_) => Protocol::MySql,
+            Self::Postgres(_) => Protocol::Postgres,
+            Self::Vnc(_) => Protocol::Vnc,
+            Self::Rdp(_) => Protocol::Rdp,
         }
     }
 
@@ -677,13 +938,13 @@ impl TargetSecrets for TargetRdpOptions {
 impl TargetSecrets for TargetOptions {
     fn secrets_mut(&mut self) -> Vec<&mut MaybeSecretRef> {
         match self {
-            TargetOptions::Ssh(o) => o.secrets_mut(),
-            TargetOptions::Http(o) => o.secrets_mut(),
-            TargetOptions::Kubernetes(o) => o.secrets_mut(),
-            TargetOptions::MySql(o) => o.secrets_mut(),
-            TargetOptions::Postgres(o) => o.secrets_mut(),
-            TargetOptions::Vnc(o) => o.secrets_mut(),
-            TargetOptions::Rdp(o) => o.secrets_mut(),
+            Self::Ssh(o) => o.secrets_mut(),
+            Self::Http(o) => o.secrets_mut(),
+            Self::Kubernetes(o) => o.secrets_mut(),
+            Self::MySql(o) => o.secrets_mut(),
+            Self::Postgres(o) => o.secrets_mut(),
+            Self::Vnc(o) => o.secrets_mut(),
+            Self::Rdp(o) => o.secrets_mut(),
         }
     }
 }
@@ -725,16 +986,19 @@ impl StoredSecrets for Target {
 #[cfg(test)]
 mod tests {
 
+    use serde_json::json;
+
     use super::{
         DatabaseTargetAuth, DatabaseTargetIamRoleAuth, DatabaseTargetPasswordAuth,
-        KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS, KubernetesTargetAuth,
-        KubernetesTargetEphemeralCertificateAuth, MaybeSecretRef, PostgresProtocolVersion,
-        RdpTargetCompression, RdpTlsSecurity, SSHTargetAuth, SecretRef, SshTargetCertificateAuth,
-        SshTargetIamRoleAuth, SshTargetPasswordAuth, SshTargetPublicKeyAuth, Target,
-        TargetHTTPOptions, TargetKubernetesOptions, TargetMySqlOptions, TargetOptions,
-        TargetPostgresOptions, TargetRdpOptions, TargetSSHOptions, Tls,
+        KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS, KubernetesImpersonation,
+        KubernetesTargetAuth, KubernetesTargetEphemeralCertificateAuth, MaybeSecretRef,
+        PostQuantumPolicy, PostgresProtocolVersion, Protocol, RdpTargetCompression, RdpTlsSecurity,
+        SSHTargetAuth, SecretRef, SshCryptoLevel, SshTargetCertificateAuth, SshTargetIamRoleAuth,
+        SshTargetPasswordAuth, SshTargetPublicKeyAuth, Target, TargetHTTPOptions,
+        TargetKubernetesOptions, TargetMySqlOptions, TargetOptions, TargetPostgresOptions,
+        TargetRdpOptions, TargetSSHOptions, Tls, TlsCryptoLevel, TlsMode,
     };
-    use crate::StoredSecrets;
+    use crate::{PostQuantumTargetProtocol, StoredSecrets};
 
     const REFERENCE: &str = "secret://vault-prod/secret/db#password";
 
@@ -819,19 +1083,6 @@ mod tests {
         assert_eq!(options, original);
     }
 
-    /// The two ways of saying "nothing specified" — an absent `tls` block and an
-    /// empty one — must both resolve to verifying.
-    #[test]
-    fn omitted_and_empty_tls_agree_on_verifying() {
-        let absent: TargetHTTPOptions = serde_json::from_str(r#"{"url":"http://t"}"#).unwrap();
-        let empty: TargetHTTPOptions =
-            serde_json::from_str(r#"{"url":"http://t","tls":{}}"#).unwrap();
-
-        assert!(absent.tls.verify);
-        assert_eq!(absent.tls, empty.tls);
-        assert_eq!(absent.tls, Tls::default());
-    }
-
     /// These fields stopped being `Option`, and m00087 drops the explicit nulls
     /// left behind rather than translating them. Their defaults therefore have to
     /// keep producing what the old `unwrap_or` did.
@@ -843,7 +1094,7 @@ mod tests {
         let postgres: TargetPostgresOptions = serde_json::from_str("{}").unwrap();
         let rdp: TargetRdpOptions = serde_json::from_str("{}").unwrap();
 
-        assert!(!ssh.allow_insecure_algos);
+        assert_eq!(ssh.crypto_level, SshCryptoLevel::Modern);
         assert!(http.headers.is_empty());
         assert_eq!(postgres.protocol_version, PostgresProtocolVersion::V3_2);
         assert_eq!(rdp.compression, RdpTargetCompression::RemoteFX);
@@ -853,22 +1104,231 @@ mod tests {
         assert_eq!(postgres.auth, empty_password);
     }
 
-    #[test]
-    fn every_target_kind_defaults_to_verifying() {
-        let mysql: TargetMySqlOptions = serde_json::from_str(r#"{"host":"t"}"#).unwrap();
-        let kubernetes: TargetKubernetesOptions = serde_json::from_str("{}").unwrap();
-
-        assert!(mysql.tls.verify);
-        assert!(kubernetes.tls.verify);
+    fn ssh_from(json: serde_json::Value) -> TargetSSHOptions {
+        serde_json::from_value(json).unwrap()
     }
 
-    /// Turning verification off has to stay possible — it just has to be said.
     #[test]
-    fn verification_can_still_be_opted_out_of() {
-        let off: TargetHTTPOptions =
-            serde_json::from_str(r#"{"url":"http://t","tls":{"verify":false}}"#).unwrap();
+    fn crypto_level_falls_back_to_the_boolean_it_superseded() {
+        use SshCryptoLevel::{AllowLegacy, Modern, PostQuantumOnly};
+        let level = |json| ssh_from(json).crypto_level;
 
-        assert!(!off.tls.verify);
+        assert_eq!(
+            level(json!({"host": "h", "allow_insecure_algos": true})),
+            AllowLegacy
+        );
+        assert_eq!(
+            level(json!({"host": "h", "allow_insecure_algos": false})),
+            Modern
+        );
+        assert_eq!(
+            level(
+                json!({"host": "h", "allow_insecure_algos": true, "crypto_level": "post_quantum_only"})
+            ),
+            PostQuantumOnly
+        );
+        assert_eq!(
+            level(
+                json!({"host": "h", "allow_insecure_algos": false, "crypto_level": "allow_legacy"})
+            ),
+            AllowLegacy
+        );
+    }
+
+    /// A node that predates `crypto_level` reads only the boolean, and GitOps
+    /// accepts exactly the keys a parsed resource serializes back.
+    #[test]
+    fn serialized_options_keep_the_boolean_in_step_with_the_level() {
+        for (level, name, boolean) in [
+            (SshCryptoLevel::AllowLegacy, "allow_legacy", true),
+            (SshCryptoLevel::Modern, "modern", false),
+            (SshCryptoLevel::PostQuantumOnly, "post_quantum_only", false),
+        ] {
+            let mut options = ssh_from(json!({"host": "h"}));
+            options.crypto_level = level;
+            let stored = serde_json::to_value(options).unwrap();
+            assert_eq!(stored["crypto_level"], name);
+            assert_eq!(stored["allow_insecure_algos"], boolean);
+        }
+    }
+
+    #[test]
+    fn the_api_requires_the_boolean_and_lets_the_level_override_it() {
+        use poem_openapi::types::{ParseFromJSON, ToJSON};
+        let parse = |json| TargetSSHOptions::parse_from_json(Some(json));
+        let auth = json!({"kind": "PublicKey"});
+        let base = json!({"host": "h", "port": 22, "username": "u", "auth": auth});
+        let with = |extra: serde_json::Value| {
+            let mut request = base.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request
+        };
+
+        assert!(parse(base.clone()).is_err());
+        assert!(parse(with(json!({"crypto_level": "PostQuantumOnly"}))).is_err());
+
+        let legacy = parse(with(json!({"allow_insecure_algos": true}))).unwrap();
+        assert_eq!(legacy.crypto_level, SshCryptoLevel::AllowLegacy);
+        let response = legacy.to_json().unwrap();
+        assert_eq!(response["allow_insecure_algos"], true);
+        assert_eq!(response["crypto_level"], "AllowLegacy");
+
+        let post_quantum = parse(with(
+            json!({"allow_insecure_algos": false, "crypto_level": "PostQuantumOnly"}),
+        ))
+        .unwrap();
+        assert_eq!(post_quantum.crypto_level, SshCryptoLevel::PostQuantumOnly);
+        assert_eq!(
+            post_quantum.to_json().unwrap()["allow_insecure_algos"],
+            false
+        );
+
+        let both = with(json!({"allow_insecure_algos": true, "crypto_level": "Modern"}));
+        assert_eq!(parse(both).unwrap().crypto_level, SshCryptoLevel::Modern);
+    }
+
+    #[test]
+    fn tls_crypto_level_is_optional_in_api_requests() {
+        use poem_openapi::types::ParseFromJSON;
+        use warpgate_tls::TlsCryptoLevel;
+
+        let parse = |json| Tls::parse_from_json(Some(json)).unwrap().crypto_level;
+        assert_eq!(
+            parse(json!({"mode": "Required", "verify": true})),
+            TlsCryptoLevel::Normal
+        );
+        assert_eq!(
+            parse(json!({"mode": "Required", "verify": true, "crypto_level": "PostQuantumOnly"})),
+            TlsCryptoLevel::PostQuantumOnly
+        );
+    }
+
+    fn default_options(protocol: Protocol) -> TargetOptions {
+        let options = |kind: &str, body: serde_json::Value| {
+            serde_json::from_value(json!({ kind: body })).unwrap()
+        };
+        match protocol {
+            Protocol::Ssh => options("ssh", json!({"host": "h"})),
+            Protocol::Http => options("http", json!({"url": "http://t"})),
+            Protocol::Kubernetes => options("kubernetes", json!({"cluster_url": "https://k"})),
+            Protocol::MySql => options("mysql", json!({"host": "h"})),
+            Protocol::Postgres => options("postgres", json!({"host": "h"})),
+            Protocol::Vnc => options("vnc", json!({"host": "h"})),
+            Protocol::Rdp => options("rdp", json!({"host": "h"})),
+        }
+    }
+
+    #[test]
+    fn the_target_policy_tightens_exactly_the_protocols_it_can() {
+        let everything = PostQuantumPolicy {
+            targets: Protocol::all().collect(),
+            ..Default::default()
+        };
+        for protocol in Protocol::all() {
+            let stored = default_options(protocol);
+            assert_eq!(stored.protocol(), protocol);
+            assert_eq!(
+                stored.clone().for_connection(&PostQuantumPolicy::default()),
+                stored,
+                "{protocol}"
+            );
+            assert_eq!(
+                stored.clone().for_connection(&everything) != stored,
+                PostQuantumTargetProtocol::of(protocol).is_some(),
+                "{protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_quantum_only_tls_cannot_be_skipped() {
+        let policy = PostQuantumPolicy {
+            targets: [Protocol::MySql].into_iter().collect(),
+            ..Default::default()
+        };
+        let TargetOptions::MySql(mysql) = default_options(Protocol::MySql).for_connection(&policy)
+        else {
+            unreachable!()
+        };
+        assert_eq!(mysql.tls.crypto_level, TlsCryptoLevel::PostQuantumOnly);
+        assert_eq!(mysql.tls.mode, TlsMode::Required);
+
+        let mut own_choice: TargetHTTPOptions =
+            serde_json::from_value(json!({"url": "http://t"})).unwrap();
+        own_choice.tls.mode = TlsMode::Disabled;
+        own_choice.tls.crypto_level = TlsCryptoLevel::PostQuantumOnly;
+        let TargetOptions::Http(http) =
+            TargetOptions::Http(own_choice).for_connection(&PostQuantumPolicy::default())
+        else {
+            unreachable!()
+        };
+        assert_eq!(http.tls.mode, TlsMode::Required);
+
+        let TargetOptions::Ssh(ssh) =
+            default_options(Protocol::Ssh).for_connection(&PostQuantumPolicy {
+                targets: [Protocol::Ssh].into_iter().collect(),
+                ..Default::default()
+            })
+        else {
+            unreachable!()
+        };
+        assert_eq!(ssh.crypto_level, SshCryptoLevel::PostQuantumOnly);
+
+        let legacy_rdp: TargetOptions = serde_json::from_value(json!({"rdp": {
+            "host": "h", "tls_security": "tls_1_0_unsafe", "crypto_level": "post_quantum_only",
+        }}))
+        .unwrap();
+        let TargetOptions::Rdp(rdp) = legacy_rdp.for_connection(&PostQuantumPolicy::default())
+        else {
+            unreachable!()
+        };
+        assert_eq!(rdp.tls_security, RdpTlsSecurity::Tls12);
+    }
+
+    /// The two ways of saying "nothing specified" — an absent `tls` block and an
+    /// empty one — must both resolve to verifying.
+    #[test]
+    fn every_target_kind_defaults_to_verifying() {
+        use serde_json::from_str;
+
+        let http = |json: &str| from_str::<TargetHTTPOptions>(json).unwrap().tls;
+        let mysql = |json: &str| from_str::<TargetMySqlOptions>(json).unwrap().tls;
+        let postgres = |json: &str| from_str::<TargetPostgresOptions>(json).unwrap().tls;
+        let kubernetes = |json: &str| from_str::<TargetKubernetesOptions>(json).unwrap().tls;
+
+        for tls in [
+            http(r#"{"url":"http://t"}"#),
+            http(r#"{"url":"http://t","tls":{}}"#),
+            mysql("{}"),
+            mysql(r#"{"tls":{}}"#),
+            postgres("{}"),
+            postgres(r#"{"tls":{}}"#),
+            kubernetes("{}"),
+            kubernetes(r#"{"tls":{}}"#),
+        ] {
+            assert!(tls.verify);
+            assert_eq!(tls, Tls::default());
+        }
+    }
+
+    #[test]
+    fn kubernetes_admin_api_uses_default_impersonation_when_omitted() {
+        use poem_openapi::types::ParseFromJSON;
+
+        let request = json!({
+            "cluster_url": "https://kubernetes.example.com",
+            "tls": { "mode": "Required", "verify": false },
+            "auth": {
+                "kind": "EphemeralCertificate",
+                "validity_seconds": 300,
+                "username": "warpgate-operator"
+            }
+        });
+        let options = TargetKubernetesOptions::parse_from_json(Some(request)).unwrap();
+        assert_eq!(options.impersonation, KubernetesImpersonation::Off);
     }
 
     #[test]
@@ -902,6 +1362,7 @@ mod tests {
             cluster_url: "https://kubernetes.example.com".to_string(),
             tls: Tls::default(),
             auth: KubernetesTargetAuth::EphemeralCertificate(too_short),
+            impersonation: KubernetesImpersonation::Off,
         };
         assert!(options.validate().is_err());
     }

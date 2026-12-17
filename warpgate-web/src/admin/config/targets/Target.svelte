@@ -11,10 +11,14 @@
     } from '@sveltestrap/sveltestrap'
     import {
         api,
+        PostQuantumTargetProtocol,
         type Role,
+        SshCryptoLevel,
         type Target,
         type TargetGroup,
     } from 'admin/lib/api'
+    import HelpText from 'admin/lib/HelpText.svelte'
+    import { variantLabel } from 'admin/lib/jsonSchema'
     import ManagedObjectStatus from 'admin/lib/ManagedObjectStatus.svelte'
     import Section from 'admin/lib/Section.svelte'
     import SectionedForm from 'admin/lib/SectionedForm.svelte'
@@ -23,7 +27,9 @@
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import DurationInput from 'common/DurationInput.svelte'
     import { stringifyError } from 'common/errors'
+    import InfoBox from 'common/InfoBox.svelte'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import RateLimitInput from 'common/RateLimitInput.svelte'
     import SecretRefInput from 'common/SecretRefInput.svelte'
     import StickyActionBar from 'common/StickyActionBar.svelte'
@@ -37,6 +43,7 @@
     import { replace } from 'svelte-spa-router'
     import TlsConfiguration from '../../TlsConfiguration.svelte'
     import HttpHeadersEditor from './http/HeadersEditor.svelte'
+    import TargetKubernetesOptions from './kubernetes/Options.svelte'
     import ProtocolDocs from './ProtocolDocs.svelte'
     import TargetRdpOptions from './rdp/Options.svelte'
     import TargetSshOptions from './ssh/Options.svelte'
@@ -81,39 +88,18 @@
                 target.options.externalHost =
                     target.options.externalHost || undefined
             }
+            if (target.options.kind === 'Ssh') {
+                // Deprecated but still required; a server that predates
+                // cryptoLevel reads only this
+                target.options.allowInsecureAlgos =
+                    target.options.cryptoLevel === SshCryptoLevel.AllowLegacy
+            }
             target = await api.updateTarget({
                 id: params.id,
                 targetDataRequest: target,
             })
         } catch (err) {
             error = await stringifyError(err)
-        }
-    }
-
-    function setKubernetesAuth(event: Event) {
-        if (!target || target.options.kind !== 'Kubernetes') return
-
-        switch ((event.currentTarget as HTMLSelectElement).value) {
-            case 'Certificate':
-                target.options.auth = {
-                    kind: 'Certificate',
-                    certificate: '',
-                    privateKey: '',
-                }
-                break
-            case 'Token':
-                target.options.auth = { kind: 'Token', token: '' }
-                break
-            case 'EphemeralCertificate':
-                target.options.auth = {
-                    kind: 'EphemeralCertificate',
-                    validitySeconds: 300,
-                    username: undefined,
-                }
-                break
-            case 'IamRole':
-                target.options.auth = { kind: 'IamRole' }
-                break
         }
     }
 
@@ -193,7 +179,8 @@
                             </Loadable>
                         {/if}
 
-                        {#key connectionsInstructionsModalOpen}<!-- regenerate examples when modal opens -->
+                        {#key connectionsInstructionsModalOpen}
+                            <!-- regenerate examples when modal opens -->
                             <ConnectionInstructions
                                 targetName={target.name}
                                 username={selectedUsername}
@@ -292,32 +279,32 @@
                             </FormGroup>
                         </Section>
 
-                        <Section id="target-options" title="Target options">
-                            {#if target.options.kind === 'Ssh'}
-                                <TargetSshOptions
-                                    id={target.id}
-                                    name={target.name}
-                                    options={target.options}
-                                />
-                            {/if}
+                        {#if target.options.kind === 'Ssh'}
+                            <TargetSshOptions
+                                id={target.id}
+                                name={target.name}
+                                options={target.options}
+                            />
+                        {/if}
 
-                            {#if target.options.kind === 'Vnc'}
-                                <TargetVncOptions
-                                    id={target.id}
-                                    name={target.name}
-                                    bind:options={target.options}
-                                />
-                            {/if}
+                        {#if target.options.kind === 'Vnc'}
+                            <TargetVncOptions
+                                id={target.id}
+                                name={target.name}
+                                bind:options={target.options}
+                            />
+                        {/if}
 
-                            {#if target.options.kind === 'Rdp'}
-                                <TargetRdpOptions
-                                    id={target.id}
-                                    name={target.name}
-                                    bind:options={target.options}
-                                />
-                            {/if}
+                        {#if target.options.kind === 'Rdp'}
+                            <TargetRdpOptions
+                                id={target.id}
+                                name={target.name}
+                                bind:options={target.options}
+                            />
+                        {/if}
 
-                            {#if target.options.kind === 'Http'}
+                        {#if target.options.kind === 'Http'}
+                            <Section title="Connection" id="connection">
                                 <FormGroup floating label="Target URL">
                                     <input
                                         class="form-control"
@@ -327,30 +314,65 @@
 
                                 <TlsConfiguration
                                     bind:value={target.options.tls}
+                                    protocol={PostQuantumTargetProtocol.Http}
                                 />
+                            </Section>
 
-                                {#if $serverInfo?.externalHost}
-                                    <FormGroup
-                                        floating
-                                        label="Bind to a domain"
+                            <Section title="Domain binding" id="domain-binding">
+                                <FormGroup
+                                    floating
+                                    disabled={!$serverInfo?.externalHost}
+                                    label="Bind to a domain"
+                                >
+                                    <Input
+                                        type="text"
+                                        placeholder={`foo.${$serverInfo?.externalHost}`}
+                                        bind:value={target.options.externalHost}
+                                    />
+                                </FormGroup>
+                                <HelpText>
+                                    <a
+                                        href="https://warpgate.null.page/http-domain-binding/"
+                                        target="_blank"
                                     >
-                                        <Input
-                                            type="text"
-                                            placeholder={`foo.${$serverInfo.externalHost}`}
-                                            bind:value={target.options
-                                                .externalHost}
-                                        />
-                                    </FormGroup>
+                                        Domain binding
+                                    </a>
+                                    lets you hard-link a subdomain of Warpgate's
+                                    host to this target.
+                                </HelpText>
+                                {#if !$serverInfo?.externalHost}
+                                    <InfoBox>
+                                        Domain binding requires either the
+                                        <code>external_host</code>
+                                        option to be set, or a usable
+                                        <code>Host</code>
+                                        header.
+                                    </InfoBox>
                                 {/if}
 
-                                <h4 class="mt-4">Additional headers</h4>
+                                <InfoBox variant="warning">
+                                    Unless you fully trust this target, you
+                                    should use domain binding. It protects you
+                                    from untrusted JavaScript sending API
+                                    requests to Warpgate's own API on the same
+                                    HTTP origin.
+                                </InfoBox>
+                            </Section>
+
+                            <Section
+                                title="Headers"
+                                bodyTitle="Additional headers"
+                                id="headers"
+                            >
                                 <HttpHeadersEditor
                                     bind:value={target.options.headers}
                                 />
-                            {/if}
+                            </Section>
+                        {/if}
 
-                            {#if target.options.kind === 'MySql' ||
-                                target.options.kind === 'Postgres'}
+                        {#if target.options.kind === 'MySql' ||
+                            target.options.kind === 'Postgres'}
+                            <Section title="Connection" id="connection">
                                 <div class="row">
                                     <div class="col-8">
                                         <FormGroup floating label="Target host">
@@ -374,6 +396,13 @@
                                     </div>
                                 </div>
 
+                                <TlsConfiguration
+                                    bind:value={target.options.tls}
+                                    protocol={target.options.kind}
+                                />
+                            </Section>
+
+                            <Section title="Authentication" id="authentication">
                                 <div class="row">
                                     <div class="col">
                                         <FormGroup floating label="Username">
@@ -422,134 +451,28 @@
                                         }}
                                     />
                                 {/if}
+                            </Section>
+                        {/if}
 
-                                <TlsConfiguration
-                                    bind:value={target.options.tls}
-                                />
-                            {/if}
-
-                            {#if target.options.kind === 'Kubernetes'}
-                                <FormGroup floating label="Cluster URL">
-                                    <input
-                                        class="form-control"
-                                        bind:value={target.options.clusterUrl}
-                                        placeholder="https://kubernetes.example.com:6443"
-                                    >
-                                </FormGroup>
-
-                                <h5 class="mt-3">Authentication</h5>
-                                <FormGroup floating label="Auth Type">
-                                    <select
-                                        class="form-control"
-                                        value={target.options.auth.kind}
-                                        onchange={setKubernetesAuth}
-                                    >
-                                        <option value="Certificate">
-                                            Certificate
-                                        </option>
-                                        <option value="Token">Token</option>
-                                        <option value="EphemeralCertificate">
-                                            Ephemeral client certificate
-                                        </option>
-                                        {#if $serverInfo?.runningOnEc2}
-                                            <option value="IamRole">
-                                                IAM Role
-                                            </option>
-                                        {/if}
-                                    </select>
-                                </FormGroup>
-
-                                {#if target.options.auth.kind === 'Certificate'}
-                                    <FormGroup
-                                        floating
-                                        label="Client Certificate"
-                                    >
-                                        <textarea
-                                            class="form-control"
-                                            style="height: 18rem;"
-                                            bind:value={target.options.auth
-                                                .certificate}
-                                            placeholder="-----BEGIN CERTIFICATE-----"
-                                        ></textarea>
-                                    </FormGroup>
-                                    <FormGroup
-                                        floating
-                                        label="Client Private Key"
-                                    >
-                                        <textarea
-                                            class="form-control"
-                                            style="height: 12rem;"
-                                            bind:value={target.options.auth
-                                                .privateKey}
-                                            placeholder="-----BEGIN RSA PRIVATE KEY-----"
-                                        ></textarea>
-                                    </FormGroup>
-                                {/if}
-
-                                {#if target.options.auth.kind === 'Token'}
-                                    <SecretRefInput
-                                        bind:value={target.options.auth.token}
-                                        inlineLabel="Bearer Token"
-                                        disabled={!$adminPermissions.targetsEdit}
-                                        intendedUsage={{
-                                            kind: 'Target',
-                                            id: target.id,
-                                            name: target.name,
-                                        }}
-                                    />
-                                {/if}
-
-                                {#if target.options.auth.kind === 'EphemeralCertificate'}
-                                    <Alert color="info">
-                                        Warpgate signs a short-lived client certificate for each
-                                        active session. Before enabling this target, install the
-                                        instance CA certificate in the Kubernetes API server's
-                                        client-CA trust bundle. Configure a Kubernetes username below
-                                        when target access should use a shared, target-specific RBAC
-                                        identity.
-                                    </Alert>
-                                    <FormGroup floating label="Certificate validity (seconds)">
-                                        <input
-                                            class="form-control"
-                                            type="number"
-                                            min="60"
-                                            max="600"
-                                            bind:value={target.options.auth.validitySeconds}
-                                        >
-                                        <small class="form-text text-muted">
-                                            60–600 seconds; 300 seconds by default. Kubernetes
-                                            audit records the user as
-                                            <code>warpgate:&lt;username&gt;</code>.
-                                        </small>
-                                    </FormGroup>
-                                    <FormGroup floating label="Kubernetes username (optional)">
-                                        <input
-                                            class="form-control"
-                                            type="text"
-                                            autocomplete="off"
-                                            placeholder="warpgate-operator"
-                                            bind:value={target.options.auth.username}
-                                        >
-                                        <small class="form-text text-muted">
-                                            The certificate CN. If omitted, Kubernetes receives
-                                            <code>warpgate:&lt;username&gt;</code> and the target-ID
-                                            group. Names beginning with <code>system:</code> are
-                                            rejected.
-                                        </small>
-                                    </FormGroup>
-                                {/if}
-
-                                <TlsConfiguration
-                                    bind:value={target.options.tls}
-                                />
-                            {/if}
-                        </Section>
+                        {#if target.options.kind === 'Kubernetes'}
+                            <TargetKubernetesOptions
+                                id={target.id}
+                                name={target.name}
+                                bind:options={target.options}
+                            />
+                        {/if}
 
                         <Section
                             id="roles"
                             title="Roles"
                             bodyTitle="Allow access for roles"
                         >
+                            <OnboardingHint>
+                                Decide which users can access this target. Each
+                                role can correspond to multiple users. Tick
+                                <em>admin</em>
+                                here to give yourself access.
+                            </OnboardingHint>
                             <Loadable promise={loadRolesPromise}>
                                 {#snippet children(roles)}
                                     <div

@@ -26,7 +26,8 @@ use warpgate_common::{TargetHTTPOptions, WarpgateError, try_block};
 use warpgate_common_http::logging::{get_client_ip, log_request_result};
 use warpgate_common_http::{
     AuthenticatedRequestContext, SessionAuthorization, SessionKeepalive, SessionKeepaliveGuard,
-    UpstreamBody, buffer_response,
+    UpstreamBody, WARPGATE_AUTH_SCHEME, authorization_credential, buffer_response,
+    passthrough_accept_encoding,
 };
 use warpgate_core::AdmittedTarget;
 use warpgate_tls::{TlsMode, configure_tls_connector};
@@ -288,6 +289,19 @@ fn cookie_header_for_target(req: &Request) -> Result<Option<String>> {
     Ok((!cookies.is_empty()).then(|| cookies.join("; ")))
 }
 
+/// The client's `Authorization` header without a ticket presented with the
+/// Warpgate scheme, which would let the target replay it against Warpgate.
+fn authorization_header_for_target(req: &Request) -> Option<String> {
+    let values: Vec<_> = req
+        .headers()
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| authorization_credential(value, WARPGATE_AUTH_SCHEME).is_none())
+        .collect();
+    (!values.is_empty()).then(|| values.join("; "))
+}
+
 fn copy_server_request<B: SomeRequestBuilder>(req: &Request, mut target: B) -> Result<B> {
     for k in req.headers().keys() {
         if !may_forward_header(k) {
@@ -295,6 +309,12 @@ fn copy_server_request<B: SomeRequestBuilder>(req: &Request, mut target: B) -> R
         }
         if k == http::header::COOKIE {
             if let Some(value) = cookie_header_for_target(req)? {
+                target = target.header(k.clone(), value);
+            }
+            continue;
+        }
+        if k == http::header::AUTHORIZATION {
+            if let Some(value) = authorization_header_for_target(req) {
                 target = target.header(k.clone(), value);
             }
             continue;
@@ -314,7 +334,6 @@ fn copy_server_request<B: SomeRequestBuilder>(req: &Request, mut target: B) -> R
 }
 
 fn target_accept_encoding(req: &Request) -> HeaderValue {
-    let identity = HeaderValue::from_static("identity");
     let wants_html = req
         .headers()
         .get_all(http::header::ACCEPT)
@@ -322,12 +341,9 @@ fn target_accept_encoding(req: &Request) -> HeaderValue {
         .any(|v| v.to_str().is_ok_and(|v| v.contains("text/html")));
     if wants_html {
         // we need a parseable body for manipulation
-        return identity;
+        return HeaderValue::from_static("identity");
     }
-    req.headers()
-        .get(http::header::ACCEPT_ENCODING)
-        .cloned()
-        .unwrap_or(identity)
+    passthrough_accept_encoding(req.headers())
 }
 
 fn inject_forwarding_headers<B: SomeRequestBuilder>(
@@ -602,9 +618,9 @@ async fn proxy_ws_inner(
     client_request = inject_own_headers(req, client_request).await?;
     client_request = rewrite_request(client_request, &options)?;
 
-    let tls_config = configure_tls_connector(!options.tls.verify, false, None)
-        .await
-        .map_err(poem::error::InternalServerError)?;
+    let tls_config =
+        configure_tls_connector(!options.tls.verify, false, None, options.tls.crypto_level)
+            .map_err(poem::error::InternalServerError)?;
     let connector = Connector::Rustls(Arc::new(tls_config));
 
     let connect = connect_async_tls_with_config(
@@ -707,7 +723,45 @@ async fn proxy_ws_inner(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use warpgate_common::http_headers::X_WARPGATE_TICKET;
+    use warpgate_common::{PostQuantumPolicy, Protocol, TargetOptions};
+
     use super::*;
+
+    #[test]
+    fn a_post_quantum_only_target_is_never_reached_over_plain_ws() {
+        let request = Request::builder().uri(Uri::from_static("/socket")).finish();
+        let websocket_uri = |tls: serde_json::Value, policy: &PostQuantumPolicy| {
+            let options = serde_json::from_value(json!({"url": "http://app", "tls": tls})).unwrap();
+            let TargetOptions::Http(options) = TargetOptions::Http(options).for_connection(policy)
+            else {
+                panic!("not an HTTP target")
+            };
+            construct_uri(&request, &options, true).unwrap().to_string()
+        };
+        let no_policy = PostQuantumPolicy::default();
+        let http_targets = PostQuantumPolicy {
+            targets: [Protocol::Http].into_iter().collect(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            websocket_uri(json!({"mode": "disabled"}), &no_policy),
+            "ws://app/socket"
+        );
+        assert_eq!(
+            websocket_uri(
+                json!({"mode": "disabled", "crypto_level": "post_quantum_only"}),
+                &no_policy
+            ),
+            "wss://app/socket"
+        );
+        assert_eq!(
+            websocket_uri(json!({"mode": "disabled"}), &http_targets),
+            "wss://app/socket"
+        );
+    }
 
     fn forwarded_cookie_header(values: &[&str]) -> Option<String> {
         let mut request = Request::builder();
@@ -752,6 +806,35 @@ mod tests {
             .unwrap();
         let names: Vec<_> = copied.headers().keys().map(HeaderName::as_str).collect();
         assert_eq!(names, ["x-custom"]);
+    }
+
+    #[test]
+    fn warpgate_ticket_is_not_copied_to_the_target() {
+        let copied_authorization = |values: &[&str]| {
+            let mut req = Request::builder().header(&X_WARPGATE_TICKET, "secret");
+            for value in values {
+                req = req.header(http::header::AUTHORIZATION, *value);
+            }
+            let copied = copy_server_request(&req.finish(), http::Request::builder())
+                .unwrap()
+                .body(())
+                .unwrap();
+            assert!(!copied.headers().contains_key(&X_WARPGATE_TICKET));
+            copied
+                .headers()
+                .get(http::header::AUTHORIZATION)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(copied_authorization(&["Warpgate secret"]), None);
+        assert_eq!(copied_authorization(&["warpgate secret"]), None);
+        assert_eq!(
+            copied_authorization(&["Warpgate secret", "Basic dXNlcjpwYXNz"]),
+            Some("Basic dXNlcjpwYXNz".to_owned())
+        );
+        assert_eq!(
+            copied_authorization(&["Bearer target-token"]),
+            Some("Bearer target-token".to_owned())
+        );
     }
 
     #[test]
@@ -929,7 +1012,7 @@ mod tests {
 
     #[test]
     fn rewrite_response_removes_future_expiration() {
-        // A genuine persistent cookie must keep the expiry the origin set.
+        // A future expiry is dropped, so the cookie only lives for the browser session.
         let cookie = rewrite_cookie("lsws_uid=abc; Path=/; Expires=Tue, 01 Jan 2999 00:00:00 GMT");
         assert_eq!(cookie.expires(), None);
     }

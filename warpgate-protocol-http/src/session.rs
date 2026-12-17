@@ -12,7 +12,7 @@ use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_socket_addr;
 use warpgate_common_http::{SessionAuthorization, SessionKeepalive};
 use warpgate_core::{State, UserSessionStateInit, WarpgateServerHandle};
-use warpgate_db_entities::{HttpSession, UserSession};
+use warpgate_db_entities::HttpSession;
 
 use crate::common::{PROTOCOL_NAME, SessionExt};
 use crate::middleware::ticket::{TicketSessionKey, ticket_session_key};
@@ -68,8 +68,10 @@ impl std::ops::Deref for UserBoundHandle {
 /// The user the request's browser session is authorized as, if any.
 fn request_auth_user_id(session: &Session) -> Option<UserId> {
     match session.get_auth() {
-        Some(SessionAuthorization::User { user_id, .. })
-        | Some(SessionAuthorization::Ticket { user_id, .. }) => Some(user_id),
+        Some(
+            SessionAuthorization::User { user_id, .. }
+            | SessionAuthorization::Ticket { user_id, .. },
+        ) => Some(user_id),
         None => None,
     }
 }
@@ -208,9 +210,7 @@ impl SessionStore {
     /// live entry for: the parent row is validated once here. `None` means the
     /// row is gone, ended or not an HTTP session — nothing to re-attach to.
     /// Per-request liveness comes from the cookie-session storage row, which a
-    /// close deletes cluster-wide. A row with no user yet (a ticket that only
-    /// ever hit a non-proxy route never attributes one) passes regardless of
-    /// the request's own auth, the same as the live-entry check above.
+    /// close deletes cluster-wide.
     async fn adopt_handle_for(
         &mut self,
         req: &Request,
@@ -237,7 +237,7 @@ impl SessionStore {
         else {
             return Ok(None);
         };
-        if row.user_id.is_some() && row.user_id != request_auth_user_id(session) {
+        if row.user_id != request_auth_user_id(session) {
             return Err(poem::Error::from_status(
                 poem::http::StatusCode::UNAUTHORIZED,
             ));
@@ -297,12 +297,11 @@ impl SessionStore {
         let Some(this) = self.this.upgrade() else {
             return Err(anyhow::anyhow!("Invalid session state").into());
         };
-        self.spawn_close_listener(this, ctx.services().db.clone(), id, session_handle_rx);
+        Self::spawn_close_listener(this, ctx.services().db.clone(), id, session_handle_rx);
         Ok(())
     }
 
     fn spawn_close_listener(
-        &self,
         this: Arc<Mutex<Self>>,
         db: DatabaseConnection,
         id: UserSessionId,
@@ -315,7 +314,7 @@ impl SessionStore {
                         // A cluster-wide logout, not just a local detach: the
                         // stored browser sessions are what keep the login
                         // valid on every node.
-                        if let Err(error) = UserSession::revoke(&db, id).await {
+                        if let Err(error) = warpgate_core::user_sessions::revoke(&db, id).await {
                             error!(%id, %error, "Could not revoke the closed HTTP session");
                         }
                         info!(%id, "Removed HTTP session");

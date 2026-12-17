@@ -10,12 +10,13 @@ use sea_orm::{
 use time::{Duration, OffsetDateTime};
 use tracing::*;
 use uuid::Uuid;
-use warpgate_common::audit::AuditEvent;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
 use warpgate_common::{Secret, TargetId, UserId, WarpgateError};
+use warpgate_db_entities::Ticket::TicketOrigin;
 use warpgate_db_entities::TicketRequest::TicketRequestStatus;
 use warpgate_db_entities::{Parameters, Target, Ticket, TicketRequest, begin_write};
 
+use crate::logging::AuditEvent;
 use crate::{ConfigProvider, ConfigProviderEnum};
 
 pub struct TicketRequestResult {
@@ -165,6 +166,7 @@ pub async fn create_ticket_request(
             effective_duration,
             effective_uses,
             &params.description,
+            TicketOrigin::RoleAccess,
         )
         .await?;
 
@@ -252,6 +254,7 @@ async fn insert_self_service_ticket(
     duration_seconds: Option<i64>,
     uses: Option<i16>,
     description: &str,
+    origin: TicketOrigin,
 ) -> Result<(Uuid, Secret<String>), WarpgateError> {
     let secret = generate_ticket_secret();
     let ticket_id = Uuid::new_v4();
@@ -266,7 +269,7 @@ async fn insert_self_service_ticket(
         expiry: Set(expiry),
         uses_left: Set(uses),
         description: Set(description.to_string()),
-        self_service: Set(true),
+        origin: Set(origin),
     };
     ticket.insert(db_conn).await?;
 
@@ -386,8 +389,7 @@ pub async fn activate_ticket_request(
     let username = warpgate_db_entities::User::Entity::find_by_id(user_id)
         .one(db_conn)
         .await?
-        .map(|user| user.username)
-        .unwrap_or_default();
+        .map_or_default(|user| user.username);
 
     let txn = begin_write(db_conn).await?;
 
@@ -398,6 +400,7 @@ pub async fn activate_ticket_request(
         effective_duration,
         max_uses,
         &request.description,
+        TicketOrigin::AdminApproved,
     )
     .await?;
 
@@ -484,17 +487,4 @@ pub async fn list_ticket_requests(
     }
 
     Ok(query.all(db_conn).await?)
-}
-
-/// Deletes a ticket and closes its admitted sessions through the shared
-/// service, then wakes access watchers on every cluster node.
-pub async fn revoke_ticket(
-    services: &crate::Services,
-    ticket_id: Uuid,
-) -> Result<(), WarpgateError> {
-    services.delete_ticket_closing_sessions(ticket_id).await?;
-    services
-        .cluster
-        .notify_global(crate::cluster::ClusterNotification::AccessRevoked);
-    Ok(())
 }

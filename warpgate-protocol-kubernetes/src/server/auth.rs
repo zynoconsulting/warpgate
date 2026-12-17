@@ -7,27 +7,25 @@ use poem::Request;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 use warpgate_aws::EksClusterInfo;
 use warpgate_ca::{deserialize_certificate, serialize_certificate_serial};
-use warpgate_common::auth::{
-    AuthCredential, AuthResult, AuthState, AuthStateUserInfo, CredentialKind,
-};
+use warpgate_common::auth::{AuthResult, AuthState, AuthStateUserInfo, CredentialKind};
 use warpgate_common::{
-    Protocol, Secret, Target, TargetId, TargetKubernetesOptions, TargetOptions, User,
-    UserRequireCredentialsPolicy, UserSessionId, WarpgateError,
+    PostQuantumService, Protocol, Secret, Target, TargetId, TargetKubernetesOptions, TargetOptions,
+    User, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::authorization_token;
 use warpgate_common_http::logging::get_client_ip_addr;
-use warpgate_core::auth::submit_credential;
-use warpgate_core::login_protection::FailedAttemptInfo;
+use warpgate_core::logging::AuditEvent;
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_active_self_service_ticket, authorize_for_target, validate_ticket,
+    authorize_for_target, authorize_with_active_ticket, resume_active_ticket, validate_ticket,
     vet_credential_bearer, wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
+use warpgate_tls::{TlsCryptoLevel, configure_http_tls_connector, set_client_certificate};
 
 use crate::server::client_certs::RequestCertificateExt;
 
@@ -58,11 +56,11 @@ impl TransportCredential {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum KubernetesIdentity {
     User {
         user: User,
         credential: TransportCredential,
-        oidc_credential: Option<AuthCredential>,
     },
     Ticket(ValidatedTicket),
 }
@@ -90,25 +88,6 @@ pub fn unauthorized() -> poem::Error {
     )
 }
 
-pub(crate) struct CachedEphemeralKubernetesIdentity {
-    pem_bundle: String,
-    not_after: SystemTime,
-}
-
-pub(crate) type EphemeralKubernetesIdentityCache =
-    Arc<Mutex<Option<CachedEphemeralKubernetesIdentity>>>;
-
-/// True if the given protocol slot of `policy` (selected by `pick`, e.g.
-/// `|p| p.kubernetes.as_ref()`) is an explicit, non-empty list of required
-/// credential kinds. `None` (no policy, or no entry for this protocol) and an
-/// explicit empty list both mean "no requirement" and return `false`.
-fn policy_requires_credentials(
-    policy: Option<&UserRequireCredentialsPolicy>,
-    pick: impl Fn(&UserRequireCredentialsPolicy) -> Option<&Vec<CredentialKind>>,
-) -> bool {
-    policy.and_then(pick).is_some_and(|kinds| !kinds.is_empty())
-}
-
 /// What kind of credential the client presented, for audit and rate-limiting.
 /// `None` means no credential was presented at all — an unauthenticated probe,
 /// not a failed login attempt.
@@ -125,17 +104,14 @@ fn presented_credential_kind(req: &Request) -> Option<&'static str> {
 /// Emit the shared `UserAuthenticationFailed1` audit event. A failed Kubernetes
 /// auth has no established session, so a fresh id tags this attempt.
 fn emit_authentication_failed(client_ip: Option<IpAddr>, credential_type: &str, reason: &str) {
-    let client_ip = client_ip.map_or_else(|| "<unknown>".to_string(), |ip| ip.to_string());
-    info!(
-        target: "audit",
-        _type = "UserAuthenticationFailed1",
-        session = %Uuid::new_v4(),
-        client_ip = %client_ip,
-        username = "",
-        credentials = %credential_type,
-        reason = %reason,
-        "Authentication failed",
-    );
+    AuditEvent::UserAuthenticationFailed {
+        session_id: UserSessionId(Uuid::new_v4()),
+        client_ip,
+        username: String::new(),
+        credentials: credential_type.to_owned(),
+        reason: reason.to_owned(),
+    }
+    .emit();
 }
 
 /// Resolve and vet the caller's identity from the request's transport credentials
@@ -165,47 +141,16 @@ pub async fn authenticate_kubernetes_user(
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
     let identity = if let Some(secret) = ticket_secret {
-        let validated = validate_ticket(
+        validate_ticket(
             &services.db,
             &services.login_protection,
             &Secret::new(secret.to_owned()),
             client_ip,
             crate::PROTOCOL_NAME,
+            &services.post_quantum_policy().await?,
         )
-        .await?;
-        match validated {
-            Some(ticket) => {
-                // The ticket secret itself is the credential here (`Bearer
-                // ticket-<secret>`), and it cannot satisfy any `CredentialKind`
-                // factor. A user with an explicit, non-empty Kubernetes
-                // credential policy therefore can never clear it this way, no
-                // matter how the ticket was granted — so this is checked, and
-                // refused, before the ticket is ever spent (spending happens
-                // later, once a session is being established).
-                // Looked up by id, and a missing user fails closed.
-                let Some(ticket_user) =
-                    warpgate_db_entities::User::Entity::find_by_id(ticket.user_info().id)
-                        .one(&services.db)
-                        .await
-                        .map_err(WarpgateError::from)?
-                        .map(User::try_from)
-                        .transpose()?
-                else {
-                    return Err(unauthorized());
-                };
-                if policy_requires_credentials(ticket_user.credential_policy.as_ref(), |p| {
-                    p.kubernetes.as_ref()
-                }) {
-                    warn!(
-                        username = %ticket_user.username,
-                        "Refusing ticket-secret Kubernetes auth: user's credential policy requires credentials a ticket secret cannot provide"
-                    );
-                    return Err(unauthorized());
-                }
-                Some(KubernetesIdentity::Ticket(ticket))
-            }
-            None => None,
-        }
+        .await?
+        .map(KubernetesIdentity::Ticket)
     } else {
         authenticate(req, services).await?
     };
@@ -215,19 +160,44 @@ pub async fn authenticate_kubernetes_user(
         // protection and is audited; a request with no credential at all is a
         // plain unauthenticated probe and is neither recorded nor audited.
         if let (Some(ip), Some(kind)) = (client_ip, credential_kind) {
-            let _ = services
+            services
                 .login_protection
-                .record_failed_attempt(FailedAttemptInfo {
-                    username: String::new(),
-                    remote_ip: ip,
-                    protocol: crate::PROTOCOL_NAME,
-                    credential_type: kind.to_string(),
-                })
+                .note_failed_login(ip, "", crate::PROTOCOL_NAME, kind)
                 .await;
             emit_authentication_failed(client_ip, kind, "no matching credential");
         }
         return Err(unauthorized());
     };
+
+    match &identity {
+        KubernetesIdentity::User { user, credential } => {
+            let policy = kubernetes_policy(user);
+            if policy.contains(&CredentialKind::Sso)
+                && !matches!(credential, TransportCredential::OidcToken { .. })
+            {
+                return Err(unauthorized());
+            }
+            if policy
+                .iter()
+                .any(|kind| !matches!(kind, CredentialKind::Sso | CredentialKind::WebUserApproval))
+            {
+                return Err(unauthorized());
+            }
+        }
+        // A ticket secret cannot supply either of the user's required factors.
+        KubernetesIdentity::Ticket(ticket) => {
+            let user = warpgate_db_entities::User::Entity::find_by_id(ticket.user_info().id)
+                .one(&services.db)
+                .await
+                .map_err(WarpgateError::from)?
+                .map(User::try_from)
+                .transpose()?
+                .ok_or_else(unauthorized)?;
+            if !kubernetes_policy(&user).is_empty() {
+                return Err(unauthorized());
+            }
+        }
+    }
 
     // Account lockout and the user's IP allow-list, both fail-closed. A ticket's
     // bearer is vetted the same way inside `validate_ticket`.
@@ -248,97 +218,55 @@ pub async fn authenticate_kubernetes_user(
     Ok(identity)
 }
 
+fn kubernetes_policy(user: &User) -> &[CredentialKind] {
+    user.credential_policy
+        .as_ref()
+        .and_then(|policy| policy.kubernetes.as_deref())
+        .unwrap_or_default()
+}
+
 /// Authorize an already-authenticated user for a Kubernetes target, applying the
-/// credential policy — a verified OIDC token can satisfy an `Sso` factor inline,
-/// and an optional web-approval factor may still block. This is the expensive
-/// step, so the caller caches the result per correlated session so it runs once
-/// per session (one approval per `kubectl` command's fan-out of requests) rather
-/// than once per request.
+/// credential policy — in practice a web-approval factor, which may block. This is
+/// the expensive step, so the caller caches the result per correlated session so it
+/// runs once per session (one approval per `kubectl` command's fan-out of requests)
+/// rather than once per request.
 ///
 /// `session_id` is that of the session the caller has registered for this
 /// request: the auth state is keyed by it, which is what lets a web approval
 /// raised on another node be routed back to the waiting request.
-///
-/// Order matters, and is enforced entirely by this being the single caller of
-/// both `authorize_for_target` and `authorize_active_self_service_ticket`
-/// below: the identity must be fully authenticated — transport credential,
-/// and the user's Kubernetes credential policy / MFA on top of it — *before*
-/// either grant is considered. A self-service ticket supplies only a
-/// temporary target grant; it must never let a request skip the identity
-/// checks a normal login would have to pass. Role is also checked before the
-/// ticket so `ticket_id` is only set when the ticket was actually needed —
-/// otherwise a role holder would get a spurious 403 mid-session if their
-/// (typically auto-approved) ticket later expired or was revoked. The target
-/// is resolved by the correlator before this policy check, as required to
-/// coordinate admissions across nodes.
 pub async fn authorize_kubernetes_target(
     req: &Request,
     user: &User,
-    oidc_credential: Option<&AuthCredential>,
     target: Target,
     session_id: UserSessionId,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let client_ip = get_client_ip_addr(req, services).await;
 
-    // Apply the credential policy to the verified OIDC credential when present,
-    // then wait for web approval if the policy still requires it.
-    let identity = authorize_kubernetes_identity(
-        services,
-        user,
-        oidc_credential,
-        client_ip,
-        &target.name,
-        session_id,
-    )
-    .await?;
-    authorize_k8s_target(services, target, identity).await
+    // When the user has a Kubernetes credential policy, enforce its web-approval
+    // factor on top of the transport identity; otherwise use the identity directly.
+    let identity =
+        authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
+    let authorization = authorize_with_active_ticket(services, &identity, target).await?;
+    Ok(authorization.ok_or_else(unauthorized)?.narrow()?)
 }
 
-/// Join an admitted session without spending another ticket use or repeating
-/// credential approval. A ticket-backed session must retain its original grant.
+/// The opener satisfied the credential policy. Re-check the existing grant
+/// before joining without consuming a use or selecting another ticket.
 pub async fn authorize_kubernetes_join(
     user: &User,
     target: Target,
-    target_session_id: warpgate_common::TargetSessionId,
+    ticket_id: Option<Uuid>,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
-    let session_result = warpgate_db_entities::TargetSession::Entity::find_by_id(target_session_id)
-        .one(&services.db)
-        .await;
-    let session = session_result.map_err(WarpgateError::from)?;
-    let Some(session) =
-        session.filter(|session| session.target_id == target.id && session.ended.is_none())
-    else {
-        return Err(unauthorized());
-    };
-    if let Some(ticket_id) = session.ticket_id {
-        let ticket_is_active = warpgate_core::has_active_self_service_ticket(
-            &services.db,
-            ticket_id,
-            user.id,
-            target.id,
-        )
-        .await?;
-        if !ticket_is_active {
-            return Err(unauthorized());
-        }
-        return TargetAuthorization::for_ticket_session(
-            user.into(),
-            target,
-            ticket_id,
-            crate::PROTOCOL_NAME,
-        )?
-        .narrow()
-        .map_err(Into::into);
-    }
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
-    let authorization =
-        authorize_for_target(services.config_provider.as_ref(), &identity, target).await?;
-    authorization
-        .ok_or_else(unauthorized)?
-        .narrow()
-        .map_err(Into::into)
+    match ticket_id {
+        Some(id) => {
+            let authorization = resume_active_ticket(&services.db, &identity, target, id).await?;
+            Ok(authorization.ok_or_else(unauthorized)?.narrow()?)
+        }
+        None => authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await,
+    }
 }
 
 fn target_not_found(target_name: &str) -> poem::Error {
@@ -366,32 +294,24 @@ pub async fn resolve_kubernetes_target(
 ///
 /// Transport authentication (WG API token, OIDC token, or client certificate)
 /// establishes *who* the caller is — it is the identity, verified out of band by
-/// [`authenticate`]. A verified OIDC token additionally carries an `Sso`
-/// credential that is submitted to the credential policy below, so an
-/// `sso`-only Kubernetes policy can be satisfied without browser approval. An
-/// API token or client certificate carries no such credential and so can only
-/// ever satisfy the policy's optional web-approval factor. Either way this is
-/// the one factor a non-interactive client can additionally satisfy on its own.
+/// [`authenticate`]. The Kubernetes credential policy only layers an optional
+/// web-approval factor on top. A required SSO factor was already checked
+/// against the verified transport credential on this request.
 ///
 /// With no policy the transport identity is used directly — unless global MFA
 /// enforcement adds a factor for Kubernetes (see `mfa_required_factor`).
-/// Otherwise a fresh auth state enforces the credential policy, submitting the
-/// OIDC credential when present and then waiting on the web-approval factor,
-/// cleared either by a cached grace-period bypass or by the user approving the
-/// pending request in the Warpgate UI while the request waits (kubectl has no
-/// default client timeout; the auth-state TTL bounds the wait).
+/// Otherwise a fresh auth state enforces the web approval, cleared either by a
+/// cached grace-period bypass or by the user approving the pending request in
+/// the Warpgate UI while the request waits (kubectl has no default client
+/// timeout; the auth-state TTL bounds the wait).
 async fn authorize_kubernetes_identity(
     services: &Services,
     user: &User,
-    oidc_credential: Option<&AuthCredential>,
     client_ip: Option<IpAddr>,
     target_name: &str,
     session_id: UserSessionId,
 ) -> poem::Result<AuthorizedIdentity> {
-    let policy_configured =
-        policy_requires_credentials(user.credential_policy.as_ref(), |p| p.kubernetes.as_ref());
-
-    if !policy_configured {
+    if !kubernetes_policy(user).contains(&CredentialKind::WebUserApproval) {
         let parameters = Parameters::Entity::get(&services.db)
             .await
             .map_err(WarpgateError::from)?;
@@ -407,39 +327,17 @@ async fn authorize_kubernetes_identity(
         }
     }
 
-    let mut supported_credential_types = vec![CredentialKind::WebUserApproval];
-    if let Some(credential) = oidc_credential {
-        supported_credential_types.push(credential.kind());
-    }
-
     let state_arc = services
         .create_auth_state(
             &session_id,
             &user.username,
             crate::PROTOCOL_NAME,
             target_name,
-            &supported_credential_types,
+            &[CredentialKind::WebUserApproval],
             client_ip,
             None,
         )
         .await?;
-
-    if let Some(credential) = oidc_credential {
-        let outcome = {
-            let mut state = state_arc.lock().await;
-            submit_credential(
-                &mut state,
-                credential.clone(),
-                services.config_provider.as_ref(),
-                &services.login_protection,
-            )
-            .await?
-        };
-        if !outcome.is_valid() {
-            warn!(username = %user.username, "Kubernetes OIDC credential rejected");
-            return Err(unauthorized());
-        }
-    }
 
     await_kubernetes_web_approval(services, user, &state_arc).await
 }
@@ -458,16 +356,7 @@ async fn await_kubernetes_web_approval(
                 return AuthorizedIdentity::from_auth_state(&*state_arc.lock().await)
                     .ok_or_else(unauthorized);
             }
-            // Wait only when web approval is all that's left: if the policy
-            // still needs another factor (e.g. `Sso` from a non-OIDC client),
-            // approving can't satisfy it and the client would hang until the
-            // approval timed out.
-            AuthResult::Need(kinds)
-                if !kinds.is_empty()
-                    && kinds
-                        .iter()
-                        .all(|kind| *kind == CredentialKind::WebUserApproval) =>
-            {
+            AuthResult::Need(kinds) if kinds.contains(&CredentialKind::WebUserApproval) => {
                 if services.try_web_approval_bypass(state_arc).await? {
                     continue;
                 }
@@ -479,12 +368,10 @@ async fn await_kubernetes_web_approval(
                     return Err(unauthorized());
                 }
             }
-            // A verified OIDC token's `Sso` credential was already submitted
-            // above, if there was one to submit; browser approval is the only
-            // other factor a non-interactive client can satisfy. So a policy
-            // still `Need`-ing anything else here — including `Sso` when the
-            // transport credential was an API token or client certificate —
-            // cannot be satisfied and is denied.
+            // Kubernetes only enforces web approval on top of transport auth; a
+            // policy that requires any other factor can't be collected for a
+            // non-interactive client and is denied. The policy editor should not
+            // offer such a combination.
             AuthResult::Need(_) | AuthResult::Rejected => {
                 warn!(username = %user.username, "Kubernetes credential policy not satisfiable");
                 return Err(unauthorized());
@@ -507,16 +394,9 @@ async fn authenticate(
     // Bearer token authentication (API tokens, then OIDC ID tokens).
     if let Some(token) = authorization_token(req, "Bearer") {
         if let Ok(Some(token)) = services.config_provider.validate_api_token(token).await {
-            if !token.permissions.user_api {
-                return Err(poem::Error::from_string(
-                    "User API access is disabled for this token",
-                    poem::http::StatusCode::FORBIDDEN,
-                ));
-            }
             return Ok(Some(KubernetesIdentity::User {
                 user: token.user,
                 credential: TransportCredential::ApiToken(token.id),
-                oidc_credential: None,
             }));
         }
 
@@ -540,7 +420,12 @@ async fn authenticate(
                 continue;
             }
 
-            let client = match warpgate_sso::SsoClient::new(provider_config.provider.clone()) {
+            let client = match warpgate_sso::SsoClient::new(
+                provider_config.provider.clone(),
+                services
+                    .service_crypto_level(PostQuantumService::Sso)
+                    .await?,
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     debug!(provider = %provider_config.name, error = %e, "Skipping SSO provider (client init failed)");
@@ -555,14 +440,6 @@ async fn authenticate(
                     debug!(provider = %provider_config.name, error = %e, "OIDC token not valid for provider");
                     continue;
                 }
-            };
-
-            // Warpgate's canonical SSO resolver keys a user linkage on the
-            // provider and verified email. That linkage is also what backs an
-            // `Sso` credential-policy check and a server-side ticket grant, so
-            // an OIDC token without an email claim cannot authenticate here.
-            let Some(email) = response.email.clone() else {
-                continue;
             };
 
             let Some(username) = warpgate_core::resolve_and_map_sso_user(
@@ -585,17 +462,12 @@ async fn authenticate(
             // the stored-SSO-linkage `validate_credential` arm, which would deny
             // legitimately-authenticated users resolved via preferred-username or
             // role mapping.
-            let user = user_for_username(services, &username).await?;
             return Ok(Some(KubernetesIdentity::User {
-                user,
+                user: user_for_username(services, &username).await?,
                 credential: TransportCredential::OidcToken {
                     provider: provider_config.name.clone(),
                     subject: response.subject,
                 },
-                oidc_credential: Some(AuthCredential::Sso {
-                    provider: provider_config.name.clone(),
-                    email,
-                }),
             }));
         }
     }
@@ -627,26 +499,22 @@ async fn authenticate(
 }
 
 /// Checks the identity's roles against a resolved Kubernetes target.
-async fn authorize_k8s_target(
-    services: &Services,
+async fn authorize_k8s_target<C: ConfigProvider + Send>(
+    config_provider: &C,
     target: Target,
-    identity: AuthorizedIdentity,
+    identity: &AuthorizedIdentity,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
-    if let Some(authorization) =
-        authorize_for_target(services.config_provider.as_ref(), &identity, target.clone()).await?
-    {
-        return authorization.narrow().map_err(Into::into);
-    }
     let target_name = target.name.clone();
-    if let Some(authorization) =
-        authorize_active_self_service_ticket(&services.db, identity, target).await?
-    {
-        return authorization.narrow().map_err(Into::into);
-    }
-    Err(poem::Error::from_string(
-        format!("Access denied to target: {target_name}"),
-        poem::http::StatusCode::FORBIDDEN,
-    ))
+    authorize_for_target(config_provider, identity, target)
+        .await?
+        .ok_or_else(|| {
+            poem::Error::from_string(
+                format!("Access denied to target: {target_name}"),
+                poem::http::StatusCode::FORBIDDEN,
+            )
+        })?
+        .narrow()
+        .map_err(|_| target_not_found(&target_name))
 }
 
 /// Load a resolved SSO user by username.
@@ -671,12 +539,12 @@ async fn user_for_username(services: &Services, username: &str) -> poem::Result<
     })
 }
 
-pub(crate) async fn create_authenticated_client(
+pub async fn create_authenticated_client(
     k8s_options: &TargetKubernetesOptions,
-    user_info: &AuthStateUserInfo,
-    target_id: TargetId,
-    upstream_certificate_cache: &EphemeralKubernetesIdentityCache,
     services: &Services,
+    http1_only: bool,
+    target_id: TargetId,
+    warpgate_username: &str,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
     debug!(
         server_url = ?k8s_options.cluster_url,
@@ -686,9 +554,22 @@ pub(crate) async fn create_authenticated_client(
     );
 
     let mut client_builder = upstream_client_builder(&k8s_options.cluster_url);
+    if http1_only {
+        client_builder = client_builder.http1_only();
+    }
 
-    if !k8s_options.tls.verify {
-        client_builder = client_builder.danger_accept_invalid_certs(true);
+    // This config replaces reqwest's own TLS setup. Certificate checking and
+    // the client certificate must be set on it, not on the builder
+    let mut tls = configure_http_tls_connector(
+        !k8s_options.tls.verify,
+        k8s_options.tls.crypto_level,
+        http1_only,
+    )
+    .context("setting up TLS for the Kubernetes upstream")?;
+
+    // A plain-HTTP cluster URL has no key exchange at all
+    if k8s_options.tls.crypto_level == TlsCryptoLevel::PostQuantumOnly {
+        client_builder = client_builder.https_only(true);
     }
 
     match &k8s_options.auth {
@@ -709,27 +590,51 @@ pub(crate) async fn create_authenticated_client(
         }
         warpgate_common::KubernetesTargetAuth::Certificate(auth) => {
             // Expect PEM certificate and PEM private key in the auth config
-            // Combine into a single PEM bundle for reqwest::Identity
             let cert_pem = auth.certificate.expose_secret();
             let key_pem = auth.private_key.resolve(&*services.secret_backends).await?;
-            let pem_bundle = format!(
-                "{}\n{}\n",
-                cert_pem.trim_end_matches('\n'),
-                key_pem.expose_secret().trim_end_matches('\n')
-            );
-
-            let identity = reqwest::Identity::from_pem(pem_bundle.as_bytes())
-                .context("Invalid client certificate/key for Kubernetes upstream")?;
-            client_builder = client_builder.identity(identity);
+            set_client_certificate(
+                &mut tls,
+                cert_pem.as_bytes(),
+                key_pem.expose_secret().as_bytes(),
+            )
+            .context("Invalid client certificate/key for Kubernetes upstream")?;
+        }
+        warpgate_common::KubernetesTargetAuth::EphemeralCertificate(auth) => {
+            auth.validate().map_err(anyhow::Error::msg)?;
+            let parameters = Parameters::Entity::get(&services.db).await?;
+            let (username, groups) = match &auth.username {
+                Some(username) => (username.clone(), Vec::new()),
+                None => (
+                    format!("warpgate:{warpgate_username}"),
+                    vec![format!("warpgate:target:{target_id}")],
+                ),
+            };
+            let identity = warpgate_ca::issue_kubernetes_client_identity(
+                &parameters.ca_certificate_pem,
+                &parameters.ca_private_key_pem,
+                &username,
+                &groups,
+                Duration::from_secs(u64::from(auth.validity_seconds)),
+            )?;
+            set_client_certificate(
+                &mut tls,
+                identity.certificate_pem.as_bytes(),
+                identity.private_key_pem.as_bytes(),
+            )
+            .context("setting ephemeral Kubernetes client certificate")?;
+            client_builder = client_builder.https_only(true);
         }
         warpgate_common::KubernetesTargetAuth::IamRole(_) => {
             // EKS IAM role authentication: generate a token from the cluster URL
+            let aws_crypto_level = services
+                .service_crypto_level(PostQuantumService::Aws)
+                .await?;
             let EksClusterInfo { name, region } =
-                warpgate_aws::find_eks_cluster_by_url(&k8s_options.cluster_url)
+                warpgate_aws::find_eks_cluster_by_url(&k8s_options.cluster_url, aws_crypto_level)
                     .await
                     .context("EKS cluster lookup")?;
 
-            let token = warpgate_aws::generate_eks_token(&name, &region)
+            let token = warpgate_aws::generate_eks_token(&name, &region, aws_crypto_level)
                 .await
                 .context("EKS token generation")?;
 
@@ -741,24 +646,9 @@ pub(crate) async fn create_authenticated_client(
             );
             client_builder = client_builder.default_headers(headers);
         }
-        warpgate_common::KubernetesTargetAuth::EphemeralCertificate(auth) => {
-            auth.validate().map_err(anyhow::Error::msg)?;
-            let pem_bundle = ephemeral_kubernetes_client_identity(
-                auth.validity_seconds,
-                auth.username.as_deref(),
-                user_info,
-                target_id,
-                upstream_certificate_cache,
-                services,
-            )
-            .await?;
-            let identity = reqwest::Identity::from_pem(pem_bundle.as_bytes())
-                .context("building ephemeral Kubernetes client certificate identity")?;
-            client_builder = client_builder.identity(identity);
-        }
     }
 
-    Ok(client_builder)
+    Ok(client_builder.tls_backend_preconfigured(tls))
 }
 
 /// Retry policy for requests to the Kubernetes API server.
@@ -773,9 +663,9 @@ pub(crate) async fn create_authenticated_client(
 /// and a ClientHello with a post-quantum key share is big enough to do that.
 pub(super) fn upstream_client_builder(cluster_url: &str) -> reqwest::ClientBuilder {
     // Never follow untrusted redirects. Responses pass through still encoded:
-    // reqwest decodes with tower-http, whose gzip decoder stops after the first
-    // gzip member. Kubernetes 1.37+ (WatchListCompression) gzips a WatchList
-    // response as one member per flush, so decoding here cut it short.
+    // reqwest's gzip decoder stops after the first gzip member, and Kubernetes
+    // (WatchListCompression) gzips a WatchList response as one member per flush.
+    #[allow(clippy::disallowed_methods)] // `create_authenticated_client` sets its TLS
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
@@ -818,53 +708,6 @@ fn is_safe_to_resend(error: &(dyn std::error::Error + 'static)) -> bool {
         source = cause.source();
     }
     false
-}
-
-async fn ephemeral_kubernetes_client_identity(
-    validity_seconds: u32,
-    configured_username: Option<&str>,
-    user_info: &AuthStateUserInfo,
-    target_id: TargetId,
-    cache: &EphemeralKubernetesIdentityCache,
-    services: &Services,
-) -> anyhow::Result<String> {
-    const RENEWAL_SKEW: Duration = Duration::from_secs(15);
-
-    let now = SystemTime::now();
-    let mut cache = cache.lock().await;
-    if let Some(identity) = cache.as_ref()
-        && identity.not_after > now + RENEWAL_SKEW
-    {
-        return Ok(identity.pem_bundle.clone());
-    }
-
-    let parameters = Parameters::Entity::get(&services.db).await?;
-    let username = configured_username
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("warpgate:{}", user_info.username));
-    let groups = if configured_username.is_some() {
-        Vec::new()
-    } else {
-        vec![format!("warpgate:target:{target_id}")]
-    };
-    let identity = warpgate_ca::issue_kubernetes_client_identity(
-        &parameters.ca_certificate_pem,
-        &parameters.ca_private_key_pem,
-        &username,
-        &groups,
-        Duration::from_secs(u64::from(validity_seconds)),
-    )?;
-    let pem_bundle = format!(
-        "{}\n{}\n",
-        identity.certificate_pem.trim_end_matches('\n'),
-        identity.private_key_pem.trim_end_matches('\n'),
-    );
-    *cache = Some(CachedEphemeralKubernetesIdentity {
-        pem_bundle: pem_bundle.clone(),
-        not_after: identity.not_after,
-    });
-
-    Ok(pem_bundle)
 }
 
 /// True if `now` falls within the certificate's `[not_before, not_after]`
@@ -938,7 +781,6 @@ pub async fn validate_client_certificate(
                 return Ok(Some(KubernetesIdentity::User {
                     user: User::try_from(user)?,
                     credential: TransportCredential::ClientCertificate(credential_id),
-                    oidc_credential: None,
                 }));
             }
         }
@@ -1120,49 +962,5 @@ mod tests {
 
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[cfg(test)]
-mod policy_requires_credentials_tests {
-    use warpgate_common::UserRequireCredentialsPolicy;
-    use warpgate_common::auth::CredentialKind;
-
-    use super::policy_requires_credentials;
-
-    fn kubernetes(p: &UserRequireCredentialsPolicy) -> Option<&Vec<CredentialKind>> {
-        p.kubernetes.as_ref()
-    }
-
-    #[test]
-    fn no_policy_means_no_requirement() {
-        assert!(!policy_requires_credentials(None, kubernetes));
-    }
-
-    #[test]
-    fn policy_with_no_entry_for_protocol_means_no_requirement() {
-        let policy = UserRequireCredentialsPolicy {
-            ssh: Some(vec![CredentialKind::Password]),
-            ..Default::default()
-        };
-        assert!(!policy_requires_credentials(Some(&policy), kubernetes));
-    }
-
-    #[test]
-    fn explicit_empty_list_means_no_requirement() {
-        let policy = UserRequireCredentialsPolicy {
-            kubernetes: Some(vec![]),
-            ..Default::default()
-        };
-        assert!(!policy_requires_credentials(Some(&policy), kubernetes));
-    }
-
-    #[test]
-    fn non_empty_list_means_requirement() {
-        let policy = UserRequireCredentialsPolicy {
-            kubernetes: Some(vec![CredentialKind::Sso]),
-            ..Default::default()
-        };
-        assert!(policy_requires_credentials(Some(&policy), kubernetes));
     }
 }

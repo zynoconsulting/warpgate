@@ -15,16 +15,18 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
-use warpgate_common::{ProviderId, SecretResolver, UserId, WarpgateError};
+use warpgate_common::{PostQuantumService, ProviderId, SecretResolver, UserId, WarpgateError};
 use warpgate_db_entities::Parameters::{self, GitopsSource};
-use warpgate_db_entities::ProviderSync::{self, PlannedChange, SyncPlan, SyncStatus, SyncTrigger};
+use warpgate_db_entities::ProviderSync::{self, SyncPlan, SyncStatus, SyncTrigger};
 use warpgate_gitops::format_text;
 use warpgate_gitops::plan::{Plan, Prune, format_errors, plan};
 use warpgate_gitops::source::{Checkout, checkout, checkout_text, content_hash};
 use warpgate_gitops::types::Resource;
 use warpgate_gitops::validate::check_files;
+use warpgate_tls::TlsCryptoLevel;
 
 use super::AdmittedSessions;
+use super::audit::ChangedBy;
 use super::reconcile::{Applied, apply, load_current};
 use crate::Services;
 use crate::cluster::alive_nodes;
@@ -41,7 +43,7 @@ const MAX_ERROR_CHARS: usize = 16_000;
 
 /// The transport only bounds connecting. A remote that stalls afterwards
 /// would hold [`RUNNING`] forever.
-const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const CHECKOUT_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// One sync at a time per node; across nodes, `apply` refuses a plan that
 /// another node's apply made stale
@@ -173,7 +175,7 @@ pub async fn dry_run(
 }
 
 /// Fail when trying to `warpgate config apply` while a real source is configured
-pub fn assert_may_apply_manual_local_config(
+pub const fn assert_may_apply_manual_local_config(
     parameters: &Parameters::Model,
 ) -> Result<(), SyncError> {
     match parameters.gitops_source {
@@ -275,7 +277,7 @@ async fn sync_locked(
     match &row.error {
         Some(error) => warn!(source = %row.source, "GitOps sync failed: {error}"),
         None => {
-            info!(source = %row.source, revision = ?row.revision, status = ?row.status, "GitOps sync")
+            info!(source = %row.source, revision = ?row.revision, status = ?row.status, "GitOps sync");
         }
     }
     let outcome = Outcome {
@@ -298,23 +300,17 @@ fn audit_sync(row: &ProviderSync::Model, admin: Option<UserId>) {
     .emit();
 }
 
-fn audit_changes(sync_id: Uuid, admin: Option<UserId>, applied: &Applied<'_>) {
-    for (change, id) in &applied.changes {
-        let change = PlannedChange::from(*change);
-        let fields = (!change.fields.is_empty())
-            .then(|| serde_json::to_string(&change.fields).ok())
-            .flatten();
-        AuditEvent::ManagedResourceChanged {
-            sync_id,
-            provider: PROVIDER.label(),
-            action: format!("{:?}", change.action),
-            kind: change.kind,
-            id: *id,
-            name: change.name,
-            fields,
-            actor_user_id: admin,
-        }
-        .emit();
+fn audit_changes(sync_id: Uuid, admin: Option<UserId>, applied: &Applied) {
+    let by = ChangedBy::Sync {
+        id: sync_id,
+        provider: PROVIDER,
+        admin,
+    };
+    for entry in &applied.entries {
+        entry.log(by);
+    }
+    for change in &applied.role_assignments {
+        change.audit(by);
     }
 }
 
@@ -323,7 +319,7 @@ pub async fn record_cli_apply(
     db: &DatabaseConnection,
     files: &[(PathBuf, String)],
     plan: &Plan,
-    applied: &Applied<'_>,
+    applied: &Applied,
 ) -> Result<(), SyncError> {
     let now = OffsetDateTime::now_utc();
     let row = ProviderSync::Model {
@@ -358,7 +354,7 @@ async fn attempt_sync(
     let applied = apply(db, PROVIDER, &resources, &plan, secrets)
         .await
         .map_err(|e| e.to_string())?;
-    if applied.changes.is_empty() {
+    if applied.entries.is_empty() {
         return Ok(None);
     }
     audit_changes(attempt.id, attempt.admin, &applied);
@@ -375,7 +371,13 @@ async fn fetch_and_plan(
     reached: &mut Reached,
 ) -> Result<(Vec<Resource>, Plan), String> {
     let checkout = match input {
-        Input::Source(source) => fetch(secrets, source).await?,
+        Input::Source(source) => {
+            let crypto_level = Parameters::Entity::post_quantum_policy(db)
+                .await
+                .map_err(|e| e.to_string())?
+                .service_level(PostQuantumService::Gitops);
+            fetch(secrets, source, crypto_level).await?
+        }
         Input::Request(yaml) => Arc::new(checkout_text(yaml.clone())),
     };
     reached.revision = Some(checkout.revision.clone());
@@ -396,6 +398,7 @@ async fn fetch_and_plan(
 async fn fetch(
     secrets: &dyn SecretResolver,
     source: &GitopsSource,
+    crypto_level: TlsCryptoLevel,
 ) -> Result<Arc<Checkout>, String> {
     let password = match source {
         GitopsSource::Git(git) => Some(
@@ -416,24 +419,23 @@ async fn fetch(
     let interrupt = Arc::new(AtomicBool::new(false));
     let task = {
         let (source, interrupt) = (source.clone(), interrupt.clone());
-        tokio::task::spawn_blocking(move || checkout(&source, password, held, &interrupt))
+        tokio::task::spawn_blocking(move || {
+            checkout(&source, password, held, crypto_level, &interrupt)
+        })
     };
-    match tokio::time::timeout(CHECKOUT_TIMEOUT, task).await {
-        Ok(joined) => {
-            let checkout = joined
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            *HELD.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((source.clone(), checkout.clone()));
-            Ok(checkout)
-        }
-        Err(_) => {
-            interrupt.store(true, Ordering::Relaxed);
-            Err(format!(
-                "fetching the source took longer than {}s",
-                CHECKOUT_TIMEOUT.as_secs()
-            ))
-        }
+    if let Ok(joined) = tokio::time::timeout(CHECKOUT_TIMEOUT, task).await {
+        let checkout = joined
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        *HELD.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((source.clone(), checkout.clone()));
+        Ok(checkout)
+    } else {
+        interrupt.store(true, Ordering::Relaxed);
+        Err(format!(
+            "fetching the source took longer than {}s",
+            CHECKOUT_TIMEOUT.as_secs()
+        ))
     }
 }
 

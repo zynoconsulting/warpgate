@@ -7,9 +7,11 @@ use uuid::Uuid;
 use warpgate_common::WarpgateError;
 use warpgate_common::helpers::hash::{generate_ticket_secret, hash_secret};
 use warpgate_common_http::errors::bad_request;
+use warpgate_core::logging::CredentialChange;
 use warpgate_db_entities::ApiToken;
 
 use crate::api::auth_scheme::{FullUser, WebSessionUser};
+use crate::api::common::audit_own_credential;
 
 pub struct Api;
 
@@ -23,14 +25,6 @@ enum GetApiTokensResponse {
 struct NewApiToken {
     label: String,
     expiry: OffsetDateTime,
-    #[oai(default = "api_enabled_by_default")]
-    user_api: bool,
-    #[oai(default = "api_enabled_by_default")]
-    admin_api: bool,
-}
-
-const fn api_enabled_by_default() -> bool {
-    true
 }
 
 #[derive(Object)]
@@ -39,8 +33,6 @@ struct ExistingApiToken {
     label: String,
     created: OffsetDateTime,
     expiry: OffsetDateTime,
-    user_api: bool,
-    admin_api: bool,
 }
 
 impl From<ApiToken::Model> for ExistingApiToken {
@@ -50,8 +42,6 @@ impl From<ApiToken::Model> for ExistingApiToken {
             label: token.label,
             created: token.created,
             expiry: token.expiry,
-            user_api: token.user_api,
-            admin_api: token.admin_api,
         }
     }
 }
@@ -112,11 +102,6 @@ impl Api {
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
-        if !body.user_api && !body.admin_api {
-            return Ok(CreateApiTokenResponse::BadRequest(bad_request(
-                "Enable at least one API",
-            )));
-        }
         let parameters = ctx.parameters().await?;
         if let Some(max_seconds) = parameters.max_api_token_duration_seconds {
             let max_expiry = OffsetDateTime::now_utc() + Duration::seconds(max_seconds);
@@ -135,12 +120,18 @@ impl Api {
             expiry: Set(body.expiry),
             label: Set(body.label.clone()),
             secret_hash: Set(hash_secret(secret.expose_secret())),
-            user_api: Set(body.user_api),
-            admin_api: Set(body.admin_api),
         }
         .insert(db)
         .await
         .map_err(WarpgateError::from)?;
+
+        audit_own_credential(
+            CredentialChange::Created,
+            "api_token",
+            Some(&object.label),
+            user_model.id,
+            &user_model.username,
+        );
 
         Ok(CreateApiTokenResponse::Created(Json(TokenAndSecret {
             token: object.into(),
@@ -170,7 +161,17 @@ impl Api {
             return Ok(DeleteApiTokenResponse::NotFound);
         };
 
+        let credential_name = model.label.clone();
         model.delete(db).await?;
+
+        audit_own_credential(
+            CredentialChange::Deleted,
+            "api_token",
+            Some(&credential_name),
+            user_model.id,
+            &user_model.username,
+        );
+
         Ok(DeleteApiTokenResponse::Deleted)
     }
 }

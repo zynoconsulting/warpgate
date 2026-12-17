@@ -11,6 +11,7 @@
     import CopyableTextArea from 'common/CopyableTextArea.svelte'
     import { stringifyError } from 'common/errors'
     import InfoBox from 'common/InfoBox.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import { isSecretRef } from 'common/SecretRefInput.svelte'
     import ClientKeyModal from './ClientKeyModal.svelte'
     import GenerateClientKeyModal from './GenerateClientKeyModal.svelte'
@@ -99,7 +100,7 @@
 <div class="page-summary-bar">
     <h1>SSH keys</h1>
     <div class="d-flex gap-2 ms-auto">
-        {#if $adminPermissions.configEdit}
+        {#if $adminPermissions.sshKeysCreate}
             <Button color="primary" onclick={() => (generateModalOpen = true)}>
                 Generate
             </Button>
@@ -113,6 +114,11 @@
 {/if}
 
 {#if clientKeys}
+    <OnboardingHint>
+        These are Warpgate's internal SSH private keys that it uses to connect
+        to SSH targets. You can import your existing private keys if needed.
+    </OnboardingHint>
+
     <InfoBox>
         Add one of these keys to the targets'
         <code>authorized_keys</code>
@@ -144,27 +150,33 @@
                             await load()
                         }}
                     />
-                    {#if $adminPermissions.configEdit && !key.provider}
-                        <Button
-                            class="ms-auto"
-                            color="link px-0"
-                            onclick={e => {
-                                e.preventDefault()
-                                openEditKey(key)
-                            }}
-                        >
-                            Edit
-                        </Button>
-                        <Button
-                            class="ms-3"
-                            color="link px-0"
-                            onclick={e => {
-                                e.preventDefault()
-                                deleteKey(key)
-                            }}
-                        >
-                            Delete
-                        </Button>
+                    {#if !key.provider}
+                        {#if $adminPermissions.sshKeysEdit}
+                            <Button
+                                class="ms-auto"
+                                color="link px-0"
+                                onclick={e => {
+                                    e.preventDefault()
+                                    openEditKey(key)
+                                }}
+                            >
+                                Edit
+                            </Button>
+                        {/if}
+                        {#if $adminPermissions.sshKeysDelete}
+                            <Button
+                                class={$adminPermissions.sshKeysEdit
+                                    ? 'ms-3'
+                                    : 'ms-auto'}
+                                color="link px-0"
+                                onclick={e => {
+                                    e.preventDefault()
+                                    deleteKey(key)
+                                }}
+                            >
+                                Delete
+                            </Button>
+                        {/if}
                     {/if}
                 </div>
                 <CopyableTextArea label="Public key" value={key.publicKey} />

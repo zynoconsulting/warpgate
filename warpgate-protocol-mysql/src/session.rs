@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
 use rand::RngExt;
-use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tracing::{error, info, info_span, trace, warn};
 use url::Url;
 use warpgate_common::auth::{AuthSelector, redacted_selector};
 use warpgate_common::helpers::rng::get_crypto_rng;
-use warpgate_common::{Protocol, Secret, TargetMySqlOptions, UserSessionId, WarpgateError};
+use warpgate_common::{PostQuantumService, Protocol, Secret, TargetMySqlOptions, UserSessionId};
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthOkPermit, DbAuthTransport, Services, WarpgateServerHandle,
@@ -25,7 +24,7 @@ use warpgate_database_protocols::mysql::protocol::connect::{
 };
 use warpgate_database_protocols::mysql::protocol::response::{ErrPacket, OkPacket, Status};
 use warpgate_database_protocols::mysql::protocol::text::Query;
-use warpgate_tls::ServerTlsStream;
+use warpgate_tls::{PostQuantumPreferringServerConfig, ServerTlsStream};
 
 use crate::client::{ConnectionOptions, MySqlClient};
 use crate::error::MySqlError;
@@ -38,7 +37,7 @@ pub struct MySqlSession<S: AsyncRead + AsyncWrite + Send + Unpin> {
     challenge: [u8; 20],
     username: Option<String>,
     database: Option<String>,
-    tls_config: Arc<ServerConfig>,
+    tls_config: PostQuantumPreferringServerConfig,
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
     id: UserSessionId,
     services: Services,
@@ -99,7 +98,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
         services: Services,
         stream: S,
-        tls_config: ServerConfig,
+        tls_config: PostQuantumPreferringServerConfig,
         remote_address: SocketAddr,
     ) -> Self {
         let id = server_handle.lock().await.user_session_id();
@@ -124,7 +123,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 | Capabilities::SECURE_CONNECTION
                 | Capabilities::SSL,
             challenge: get_crypto_rng().random(),
-            tls_config: Arc::new(tls_config),
+            tls_config,
             username: None,
             database: None,
             server_handle,
@@ -270,29 +269,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             return Ok(());
         };
 
-        let admission = self
+        let admitted = self
             .server_handle
             .lock()
             .await
             .register_approved_target_session(approved)
-            .await;
-        let admitted = match admission {
-            Ok(admitted) => admitted,
-            Err(WarpgateError::TargetAccessRevoked) => {
-                warn!("Ticket was revoked or expired before the session could start");
-                self.stream.push(
-                    &ErrPacket {
-                        error_code: 1,
-                        error_message: "Warpgate access denied".to_owned(),
-                        sql_state: None,
-                    },
-                    (),
-                )?;
-                self.stream.flush().await?;
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
+            .await?;
 
         self.run_authorized_inner(handshake, admitted).await
     }
@@ -317,6 +299,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 capabilities: self.capabilities,
             },
             &*self.services.secret_backends,
+            self.services
+                .service_crypto_level(PostQuantumService::Aws)
+                .await?,
         )
         .await
         {

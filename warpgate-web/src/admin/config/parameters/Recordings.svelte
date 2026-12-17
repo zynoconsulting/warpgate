@@ -1,12 +1,25 @@
 <script lang="ts">
     import { Alert, FormGroup, Input } from '@sveltestrap/sveltestrap'
-    import { api, type ParameterValues } from 'admin/lib/api'
+    import {
+        api,
+        type ParameterValues,
+        PostQuantumService,
+        Protocol,
+    } from 'admin/lib/api'
     import HelpText from 'admin/lib/HelpText.svelte'
     import Section from 'admin/lib/Section.svelte'
     import AsyncButton from 'common/AsyncButton.svelte'
     import ParametersForm from './ParametersForm.svelte'
 
     let parameters: ParameterValues | undefined = $state()
+
+    const streamedByPolicy = $derived(
+        !!parameters &&
+            (parameters.postQuantumOnlyClients.includes(Protocol.Http) ||
+                parameters.postQuantumOnlyServices.includes(
+                    PostQuantumService.RecordingStorage,
+                )),
+    )
 
     // Switching the storage kind / credential mode replaces the object with a
     // fresh variant, since the tagged enum can't hold both shapes at once.
@@ -88,7 +101,16 @@
     }
 </script>
 
-<ParametersForm title="recordings" bind:parameters>
+<ParametersForm
+    title="recordings"
+    fields={[
+        'recordDesktopKeyboardInput',
+        'recordScp',
+        'recordingsEnable',
+        'recordingsStorage',
+    ]}
+    bind:parameters
+>
     {#snippet children(parameters)}
         <label for="recordingsEnable" class="d-flex align-items-center mb-4">
             <Input
@@ -165,22 +187,6 @@
                             bind:value={s3.prefix}
                         >
                     </FormGroup>
-                    <FormGroup floating label="Local scratch directory">
-                        <input
-                            type="text"
-                            class="form-control"
-                            placeholder="data/recordings-scratch"
-                            value={s3.scratchPath ?? ''}
-                            oninput={e =>
-                                (s3.scratchPath =
-                                    e.currentTarget.value || undefined)}
-                        >
-                    </FormGroup>
-                    <HelpText>
-                        Recordings are buffered here before upload. Relative
-                        paths resolve against the config file's directory, which
-                        the Warpgate user must be able to write to.
-                    </HelpText>
                     <label
                         for="recordingsS3PathStyle"
                         class="d-flex align-items-center mb-2"
@@ -365,6 +371,22 @@
 
                 {#if parameters.recordingsStorage.kind !== 'Disk'}
                     {@const remote = parameters.recordingsStorage}
+                    <FormGroup floating label="Local scratch directory">
+                        <input
+                            type="text"
+                            class="form-control"
+                            placeholder="data/recordings-scratch"
+                            value={remote.scratchPath ?? ''}
+                            oninput={e =>
+                                (remote.scratchPath =
+                                    e.currentTarget.value || undefined)}
+                        >
+                    </FormGroup>
+                    <HelpText>
+                        Recordings are buffered here before upload. Relative
+                        paths resolve against the config file's directory, which
+                        the Warpgate user must be able to write to.
+                    </HelpText>
                     <label
                         for="recordingsServeThroughWarpgate"
                         class="d-flex align-items-center mb-2"
@@ -378,7 +400,13 @@
                         <div>Serve recordings through Warpgate</div>
                     </label>
                     <HelpText>
-                        {#if remote.serveThroughWarpgate}
+                        {#if streamedByPolicy}
+                            Playback is always streamed by Warpgate since
+                            post-quantum enforcement is currently active for
+                            HTTP or recording storage and Warpgate cannot
+                            guarantee post-quantum key exchange via presigned
+                            URLs.
+                        {:else if remote.serveThroughWarpgate}
                             Playback is streamed by Warpgate, so the browser
                             never needs to reach the storage directly. Works
                             behind a private endpoint.

@@ -1,10 +1,29 @@
-use warpgate_common::{TargetId, UserId};
+use sea_orm::DatabaseTransaction;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::ExprTrait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::hash_secret;
-use warpgate_common::{Secret, WarpgateError};
+use warpgate_common::{Secret, TargetId, UserId, WarpgateError};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+pub enum TicketOrigin {
+    #[sea_orm(string_value = "admin_issued")]
+    AdminIssued,
+    /// Requested via self-service
+    #[sea_orm(string_value = "admin_approved")]
+    AdminApproved,
+    /// Requested via self-service and autoapproved
+    #[sea_orm(string_value = "role_access")]
+    RoleAccess,
+}
+
+impl TicketOrigin {
+    pub fn is_self_service(self) -> bool {
+        self != Self::AdminIssued
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "tickets")]
@@ -17,7 +36,7 @@ pub struct Model {
     pub description: String,
     pub target_id: TargetId,
     pub uses_left: Option<i16>,
-    pub self_service: bool,
+    pub origin: TicketOrigin,
     pub expiry: Option<OffsetDateTime>,
     pub created: OffsetDateTime,
 }
@@ -53,6 +72,20 @@ impl Related<super::Target::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+/// Serialize admission with revocation on PostgreSQL/MySQL. SQLite already
+/// reserves the writer when the transaction starts.
+pub async fn lock_for_update(
+    transaction: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<Option<Model>, WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Id, Expr::col(Column::Id))
+        .filter(Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(Entity::find_by_id(id).one(transaction).await?)
+}
 
 /// Atomic use spend
 ///

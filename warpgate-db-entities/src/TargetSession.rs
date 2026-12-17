@@ -1,13 +1,10 @@
-use warpgate_common::{TargetId, UserId};
-use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{IntoCondition, OnConflict};
 use sea_orm::QuerySelect;
+use sea_orm::entity::prelude::*;
+use sea_orm::sea_query::IntoCondition;
 use time::OffsetDateTime;
 use uuid::Uuid;
-use warpgate_common::audit::AuditEvent;
-use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{
-    NodeId, StoredSecrets, Target, TargetSessionId, UserSessionId, WarpgateError,
+    NodeId, StoredSecrets, Target, TargetId, TargetSessionId, UserSessionId, WarpgateError,
 };
 
 use crate::{TargetSession, begin_write};
@@ -87,17 +84,34 @@ pub async fn open_or_lookup(
     target: &Target,
     node_id: Option<NodeId>,
     ticket_id: Option<Uuid>,
-    user_info: &AuthStateUserInfo,
-) -> Result<TargetSessionOpenOutcome, WarpgateError> {
+) -> Result<(TargetSessionOpenOutcome, Option<super::Ticket::Model>), WarpgateError> {
     use sea_orm::ActiveValue::Set;
 
     let transaction = begin_write(db).await?;
+    // Take the ticket lock before the session lock, the same order used by
+    // ticket revocation. A revoked or expired grant cannot admit a late session.
+    let ticket = match ticket_id {
+        Some(id) => {
+            let row = super::Ticket::lock_for_update(&transaction, id).await?;
+            Some(row.ok_or(WarpgateError::InvalidTicket(id))?)
+        }
+        None => None,
+    };
     let Some(parent) = super::UserSession::lock_for_update(&transaction, user_session_id).await?
     else {
         return Err(WarpgateError::UserSessionEnded);
     };
     if parent.ended.is_some() {
         return Err(WarpgateError::UserSessionEnded);
+    }
+    if let Some(ticket) = &ticket
+        && (ticket.target_id != target.id
+            || parent.user_id != Some(ticket.user_id)
+            || ticket
+                .expiry
+                .is_some_and(|expiry| expiry <= OffsetDateTime::now_utc()))
+    {
+        return Err(WarpgateError::InvalidTicket(ticket.id));
     }
 
     let snapshot = serde_json::to_value(target.redacted())?;
@@ -112,7 +126,7 @@ pub async fn open_or_lookup(
         node_id: Set(node_id),
     };
 
-    insert_unless_already_open(model)
+    crate::insert_unless_exists(model, [Column::UserSessionId, Column::TargetId])
         .try_insert()
         .exec_without_returning(&transaction)
         .await?;
@@ -126,33 +140,11 @@ pub async fn open_or_lookup(
         })?;
     transaction.commit().await?;
 
-    let created = row.id == preferred_id;
-    if created {
-        AuditEvent::TargetSessionStarted {
-            session_id: preferred_id.0,
-            target_id: target.id,
-            target_name: target.name.clone(),
-            user_id: user_info.id,
-            username: user_info.username.clone(),
-        }
-        .emit();
-        return Ok(TargetSessionOpenOutcome::Created(row));
+    if row.id == preferred_id {
+        return Ok((TargetSessionOpenOutcome::Created(row), ticket));
     }
 
-    Ok(TargetSessionOpenOutcome::AlreadyExists(row))
-}
-
-/// The insert half of [`open_or_lookup`]: a row per `(user_session, target)`,
-/// left exactly as it is when one already exists. Built separately so a test
-/// can check the SQL it renders on every backend — the natural spelling,
-/// `OnConflict::do_nothing()`, renders as `ON DUPLICATE KEY IGNORE` on MySQL,
-/// which is not MySQL syntax; the no-op self-assignment is the portable form.
-fn insert_unless_already_open(model: ActiveModel) -> sea_orm::Insert<ActiveModel> {
-    Entity::insert(model).on_conflict(
-        OnConflict::columns([Column::UserSessionId, Column::TargetId])
-            .update_column(Column::UserSessionId)
-            .to_owned(),
-    )
+    Ok((TargetSessionOpenOutcome::AlreadyExists(row), ticket))
 }
 
 pub async fn is_open(
@@ -183,65 +175,4 @@ pub async fn open_user_sessions_admitted_by_tickets<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await?)
-}
-
-pub fn emit_ended_audit_event(session: &TargetSession::Model, user_id: UserId, username: &str) {
-    let Some(target_name) = serde_json::from_str::<serde_json::Value>(&session.target_snapshot)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("name")
-                .and_then(|name| name.as_str())
-                .map(str::to_owned)
-        })
-    else {
-        return;
-    };
-    AuditEvent::TargetSessionEnded {
-        session_id: session.id.0,
-        target_id: session.target_id,
-        target_name,
-        user_id,
-        username: username.into(),
-    }
-    .emit();
-}
-
-#[cfg(test)]
-mod tests {
-    use sea_orm::{DbBackend, QueryTrait, Set};
-
-    use super::*;
-
-    /// The statement [`open_or_lookup`] executes must be valid SQL on every
-    /// backend it can meet. This failed silently once: sea-query renders
-    /// `OnConflict::do_nothing()` as `ON DUPLICATE KEY IGNORE` on MySQL —
-    /// ERROR 1064 on a real server — and nothing before a MySQL deployment
-    /// would have said so, because the protocol test suites run on SQLite.
-    #[test]
-    fn the_open_conflict_clause_renders_valid_sql_on_every_backend() {
-        let model = ActiveModel {
-            id: Set(TargetSessionId(Uuid::new_v4())),
-            user_session_id: Set(UserSessionId(Uuid::new_v4())),
-            target_snapshot: Set("{}".into()),
-            target_id: Set(TargetId(Uuid::new_v4())),
-            started: Set(OffsetDateTime::now_utc()),
-            ended: Set(None),
-            ticket_id: Set(None),
-            node_id: Set(None),
-        };
-
-        for backend in [DbBackend::MySql, DbBackend::Postgres, DbBackend::Sqlite] {
-            let sql = insert_unless_already_open(model.clone())
-                .build(backend)
-                .to_string();
-            assert!(
-                !sql.contains("ON DUPLICATE KEY IGNORE"),
-                "{backend:?} rendered sea-query's invalid MySQL construct: {sql}",
-            );
-            let has_valid_conflict_action =
-                sql.contains("ON DUPLICATE KEY UPDATE") || sql.contains("ON CONFLICT");
-            assert!(has_valid_conflict_action, "{backend:?}: {sql}");
-        }
-    }
 }

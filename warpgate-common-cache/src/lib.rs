@@ -40,10 +40,27 @@ where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V, E>>,
     {
+        self.get_or_build_with_max_age(key, config, self.max_age, build)
+            .await
+    }
+
+    /// Limit reuse further when a specific credential has a shorter lifetime.
+    pub async fn get_or_build_with_max_age<F, Fut, E>(
+        &self,
+        key: &K,
+        config: &C,
+        max_age: Duration,
+        build: F,
+    ) -> Result<V, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<V, E>>,
+    {
+        let max_age = self.max_age.min(max_age);
         let guard = match self
             .cache
             .entry_async(key, |_, cached| {
-                if cached.config == *config && cached.created.elapsed() < self.max_age {
+                if cached.config == *config && cached.created.elapsed() < max_age {
                     EntryAction::Retain(cached.value.clone())
                 } else {
                     EntryAction::ReplaceWithGuard

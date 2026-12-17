@@ -129,10 +129,11 @@ async fn advance_key_state(
             _ => {}
         }
 
-        if cas_key_state(db, &current, own).await? {
-            match &current {
-                Some(retiring) => info!("Rotating the cluster encryption key: {retiring} -> {own}"),
-                None => info!("Cluster encryption key set to {own}"),
+        if cas_key_state(db, current.as_deref(), own).await? {
+            if let Some(retiring) = &current {
+                info!("Rotating the cluster encryption key: {retiring} -> {own}");
+            } else {
+                info!("Cluster encryption key set to {own}");
             }
             return Ok(Position::InSync);
         }
@@ -144,11 +145,11 @@ async fn advance_key_state(
 /// UPDATE parameters SET current = own, retiring = current WHERE current = <current>
 async fn cas_key_state(
     db: &DatabaseConnection,
-    current: &Option<String>,
+    current: Option<&str>,
     own: &str,
 ) -> Result<bool, WarpgateError> {
     let guard = match current {
-        Some(fp) => Parameters::Column::EncryptionKeyFp.eq(fp.clone()),
+        Some(fp) => Parameters::Column::EncryptionKeyFp.eq(fp),
         None => Parameters::Column::EncryptionKeyFp.is_null(),
     };
     let result = Parameters::Entity::update_many()
@@ -156,10 +157,7 @@ async fn cas_key_state(
             Parameters::Column::EncryptionKeyFp,
             Expr::value(Some(own.to_owned())),
         )
-        .col_expr(
-            Parameters::Column::RetiringKeyFp,
-            Expr::value(current.clone()),
-        )
+        .col_expr(Parameters::Column::RetiringKeyFp, Expr::value(current))
         .filter(guard)
         .exec(db)
         .await?;
@@ -204,11 +202,8 @@ async fn probe_undecryptable(db: &DatabaseConnection) -> Result<Vec<String>, War
     }
 
     let parameters = Parameters::Entity::get(db).await?;
-    for (kind, key) in [
-        (SshHostKeyKind::Ed25519, &parameters.ssh_host_key_ed25519),
-        (SshHostKeyKind::Rsa, &parameters.ssh_host_key_rsa),
-    ] {
-        if key.reveal().is_err() {
+    for kind in SshHostKeyKind::ALL {
+        if parameters.ssh_host_key(kind).reveal().is_err() {
             undecryptable.push(format!("SSH host key ({kind:?})"));
         }
     }
@@ -328,16 +323,10 @@ async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
         ..Default::default()
     };
     let mut changed = false;
-    for (key, slot) in [
-        (
-            &parameters.ssh_host_key_ed25519,
-            &mut model.ssh_host_key_ed25519,
-        ),
-        (&parameters.ssh_host_key_rsa, &mut model.ssh_host_key_rsa),
-    ] {
-        let mut key = key.clone();
+    for kind in SshHostKeyKind::ALL {
+        let mut key = parameters.ssh_host_key(kind).clone();
         if matches!(key.reencrypt_all(), Ok(true)) {
-            *slot = Set(key);
+            model.set(Parameters::Column::ssh_host_key(kind), key.into());
             changed = true;
         }
     }

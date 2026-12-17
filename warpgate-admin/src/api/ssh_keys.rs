@@ -9,11 +9,13 @@ use serde::Serialize;
 use warpgate_common::helpers::rng::get_crypto_rng;
 use warpgate_common::{AdminPermission, ProviderId, SecretRef, SshClientKeyId, WarpgateError};
 use warpgate_common_http::errors::bad_request;
+use warpgate_core::resources::audit::Unaudited;
 use warpgate_core::resources::ssh_client_keys::{self, KeyMaterial, SshClientKeyDataRequest};
 use warpgate_core::resources::{Actor, ResourceError};
 use warpgate_db_entities::SshClientKey;
 
 use super::AdminContext;
+use super::common::audited;
 
 pub struct Api;
 
@@ -55,6 +57,7 @@ impl From<SshClientKey::Model> for SSHClientKey {
 enum SSHClientKeyKind {
     Ed25519,
     Rsa,
+    MlDsa44Ed25519,
 }
 
 impl From<SSHClientKeyKind> for Algorithm {
@@ -64,6 +67,7 @@ impl From<SSHClientKeyKind> for Algorithm {
             SSHClientKeyKind::Rsa => Self::Rsa {
                 hash: Some(HashAlg::Sha512),
             },
+            SSHClientKeyKind::MlDsa44Ed25519 => Self::MlDsa44Ed25519,
         }
     }
 }
@@ -177,7 +181,7 @@ impl Api {
         admin: AdminContext,
         body: Json<ImportSshClientKeyRequest>,
     ) -> Result<CreateSSHClientKeyResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::SshKeysCreate)?;
 
         let key = match russh::keys::decode_secret_key(&body.secret_key, None) {
             Ok(key) => key,
@@ -201,7 +205,7 @@ impl Api {
         admin: AdminContext,
         body: Json<GenerateSSHClientKeyRequest>,
     ) -> Result<CreateSSHClientKeyResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::SshKeysCreate)?;
 
         let Json(GenerateSSHClientKeyRequest { label, kind }) = body;
         let key = PrivateKey::random(&mut get_crypto_rng(), kind.into())
@@ -220,7 +224,7 @@ impl Api {
         admin: AdminContext,
         body: Json<ImportSshClientKeyReferenceRequest>,
     ) -> Result<CreateSSHClientKeyResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::SshKeysCreate)?;
 
         let reference = SecretRef::from_str(&body.reference)?;
         let services = admin.services();
@@ -236,7 +240,11 @@ impl Api {
             label: body.label.clone(),
             is_default: body.is_default,
         };
-        created(ssh_client_keys::create(&services.db, Actor::Admin, &data, material).await)
+        created(
+            &admin,
+            ssh_client_keys::create(&services.db, Actor::Admin, &data, material).await,
+        )
+        .await
     }
 
     #[oai(
@@ -250,14 +258,16 @@ impl Api {
         id: Path<SshClientKeyId>,
         body: Json<UpdateSSHClientKeyRequest>,
     ) -> Result<UpdateSSHClientKeyResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::SshKeysEdit)?;
 
         let data = SshClientKeyDataRequest {
             label: body.label.clone(),
             is_default: body.is_default,
         };
         match ssh_client_keys::update(&admin.services().db, Actor::Admin, id.0, &data, None).await {
-            Ok(model) => Ok(UpdateSSHClientKeyResponse::Ok(Json(model.into()))),
+            Ok(key) => Ok(UpdateSSHClientKeyResponse::Ok(Json(
+                audited(&admin, key).await.into(),
+            ))),
             Err(ResourceError::EmptyName) => Ok(UpdateSSHClientKeyResponse::BadRequest(
                 bad_request("The label is empty"),
             )),
@@ -302,10 +312,13 @@ impl Api {
         admin: AdminContext,
         id: Path<SshClientKeyId>,
     ) -> Result<DeleteSSHClientKeyResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::SshKeysDelete)?;
 
         match ssh_client_keys::delete(&admin.services().db, Actor::Admin, id.0).await {
-            Ok(()) => Ok(DeleteSSHClientKeyResponse::Deleted),
+            Ok(key) => {
+                audited(&admin, key).await;
+                Ok(DeleteSSHClientKeyResponse::Deleted)
+            }
             Err(err @ ResourceError::LastClientKey) => Ok(DeleteSSHClientKeyResponse::BadRequest(
                 bad_request(err.to_string()),
             )),
@@ -330,14 +343,21 @@ async fn store_new_key(
         is_default,
     };
     let material = KeyMaterial::inline(key)?;
-    created(ssh_client_keys::create(&admin.services().db, Actor::Admin, &data, material).await)
+    created(
+        admin,
+        ssh_client_keys::create(&admin.services().db, Actor::Admin, &data, material).await,
+    )
+    .await
 }
 
-fn created(
-    result: Result<SshClientKey::Model, ResourceError>,
+async fn created(
+    admin: &AdminContext,
+    result: Result<Unaudited<SshClientKey::Model>, ResourceError>,
 ) -> Result<CreateSSHClientKeyResponse, WarpgateError> {
     match result {
-        Ok(model) => Ok(CreateSSHClientKeyResponse::Created(Json(model.into()))),
+        Ok(key) => Ok(CreateSSHClientKeyResponse::Created(Json(
+            audited(admin, key).await.into(),
+        ))),
         Err(ResourceError::KeyTaken) => Ok(CreateSSHClientKeyResponse::Conflict(Json(
             "This key is already imported".into(),
         ))),

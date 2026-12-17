@@ -1,7 +1,7 @@
-use poem_openapi::param::Query;
+use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::{Json, PlainText};
 use poem_openapi::{ApiResponse, Object, OpenApi};
-use sea_orm::{PaginatorTrait, QuerySelect};
+use sea_orm::{EntityTrait, PaginatorTrait, QuerySelect};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, ProviderId, RowId, WarpgateError};
@@ -11,7 +11,7 @@ use warpgate_core::resources::sync::{
     DryRun, SyncError, SyncRequest, dry_run, latest, newest_first,
 };
 use warpgate_core::resources::{OwnedEntity, export, release};
-use warpgate_db_entities::ProviderSync::{self, PlanStats, SyncStatus, SyncTrigger};
+use warpgate_db_entities::ProviderSync::{self, PlanStats, PlannedChange, SyncStatus, SyncTrigger};
 
 use super::AdminContext;
 use super::limited_json::LimitedJson;
@@ -23,7 +23,7 @@ pub(super) async fn release_managed<E: OwnedEntity>(
     admin: &AdminContext,
     id: E::Id,
 ) -> Result<(), WarpgateError> {
-    admin.require(AdminPermission::ConfigEdit)?;
+    admin.require(AdminPermission::GitopsManage)?;
     if let Some(provider) = release::<E, _>(&admin.services().db, id).await? {
         AuditEvent::ProviderResourceReleased {
             provider: provider.label(),
@@ -122,6 +122,14 @@ enum GetGitopsHistoryResponse {
     Ok(Json<PaginatedResponse<SyncSummary>>),
 }
 
+#[derive(ApiResponse)]
+enum GetGitopsSyncPlanResponse {
+    #[oai(status = 200)]
+    Ok(Json<Vec<PlannedChange>>),
+    #[oai(status = 404)]
+    NotFound,
+}
+
 #[derive(Object)]
 struct GitopsHistoryLatest {
     latest: Option<SyncSummary>,
@@ -143,7 +151,7 @@ impl Api {
         admin: AdminContext,
         body: LimitedJson<SyncGitopsRequest, SYNC_BODY_LIMIT>,
     ) -> Result<SyncGitopsResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::GitopsManage)?;
 
         let LimitedJson(SyncGitopsRequest { force_prune, yaml }) = body;
         let request = SyncRequest::Admin {
@@ -170,7 +178,7 @@ impl Api {
         admin: AdminContext,
         body: LimitedJson<SyncGitopsRequest, SYNC_BODY_LIMIT>,
     ) -> Result<DryRunGitopsResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::GitopsManage)?;
 
         let LimitedJson(SyncGitopsRequest { force_prune, yaml }) = body;
         let services = admin.services();
@@ -188,15 +196,14 @@ impl Api {
     }
 
     /// Every target, group, role and SSH client key that GitOps doesn't
-    /// manage yet, as resource documents that adopt them. Contains their
-    /// credentials in plain text.
+    /// manage yet, as resource documents that adopt them.
     #[oai(
         path = "/gitops/export",
         method = "get",
         operation_id = "export_gitops_unmanaged"
     )]
     async fn api_export(&self, admin: AdminContext) -> Result<ExportGitopsResponse, WarpgateError> {
-        admin.require(AdminPermission::ConfigEdit)?;
+        admin.require(AdminPermission::GitopsManage)?;
         let yaml = export::unmanaged(&admin.services().db).await?;
         AuditEvent::UnmanagedResourcesExported {
             actor_user_id: admin.auth.user_id(),
@@ -231,6 +238,31 @@ impl Api {
                 offset,
                 total,
             ),
+        )))
+    }
+
+    /// What a recorded sync changed or was refused, without the unchanged
+    /// resources
+    #[oai(
+        path = "/gitops/history/:id/plan",
+        method = "get",
+        operation_id = "get_gitops_sync_plan"
+    )]
+    async fn api_get_sync_plan(
+        &self,
+        admin: AdminContext,
+        id: Path<Uuid>,
+    ) -> Result<GetGitopsSyncPlanResponse, WarpgateError> {
+        // The field values in a plan span every managed resource
+        admin.require(AdminPermission::GitopsManage)?;
+        let Some(row) = ProviderSync::Entity::find_by_id(id.0)
+            .one(&admin.services().db)
+            .await?
+        else {
+            return Ok(GetGitopsSyncPlanResponse::NotFound);
+        };
+        Ok(GetGitopsSyncPlanResponse::Ok(Json(
+            row.plan.map_or_default(|plan| plan.0),
         )))
     }
 

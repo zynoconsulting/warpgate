@@ -5,7 +5,7 @@ use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 use warpgate_common::{
     AdminPermission, Role as RoleConfig, RoleId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, TargetSSHOptions, WarpgateError,
+    TargetGroupId, TargetId, TargetOptions, WarpgateError,
 };
 use warpgate_common_http::errors::invalid_field;
 use warpgate_core::resources::targets::{self as store, TargetDataRequest};
@@ -14,8 +14,9 @@ use warpgate_db_entities::Target::fuzzy_filter_targets;
 use warpgate_db_entities::{KnownHost, Role, Target, TargetGroup};
 
 use super::AdminContext;
+use super::common::audited;
 
-pub(crate) fn maybe_redacted_target(
+pub fn maybe_redacted_target(
     admin: &AdminContext,
     model: Target::Model,
 ) -> Result<TargetConfig, WarpgateError> {
@@ -91,7 +92,8 @@ impl ListApi {
 
         match store::create(&admin.services().db, Actor::Admin, &body).await {
             Ok(target) => Ok(CreateTargetResponse::Created(Json(maybe_redacted_target(
-                &admin, target,
+                &admin,
+                audited(&admin, target).await,
             )?))),
             Err(ResourceError::EmptyName) => Ok(CreateTargetResponse::BadRequest(invalid_field(
                 "name",
@@ -200,7 +202,7 @@ impl DetailApi {
 
         let services = admin.services();
         let target = match store::update(&services.db, Actor::Admin, id.0, &body).await {
-            Ok(target) => target,
+            Ok(target) => audited(&admin, target).await,
             Err(ResourceError::EmptyName) => {
                 warn!("Rejecting request: target name is empty");
                 return Ok(UpdateTargetResponse::BadRequest);
@@ -241,7 +243,8 @@ impl DetailApi {
 
         let services = admin.services();
         match store::delete(&services.db, Actor::Admin, id.0).await {
-            Ok(admitted) => {
+            Ok((target, admitted)) => {
+                audited(&admin, target).await;
                 services.close_admitted_sessions(admitted).await?;
                 Ok(DeleteTargetResponse::Deleted)
             }
@@ -273,12 +276,9 @@ impl DetailApi {
 
         let target: TargetConfig = target.try_into()?;
 
-        let options: TargetSSHOptions = match target.options {
-            TargetOptions::Ssh(x) => x,
-            _ => {
-                warn!("Rejecting request: known SSH host keys are only kept for SSH targets");
-                return Ok(TargetKnownSshHostKeysResponse::InvalidType);
-            }
+        let TargetOptions::Ssh(options) = target.options else {
+            warn!("Rejecting request: known SSH host keys are only kept for SSH targets");
+            return Ok(TargetKnownSshHostKeysResponse::InvalidType);
         };
 
         let known_hosts = KnownHost::Entity::find()
@@ -367,7 +367,10 @@ impl RolesApi {
         admin.require(AdminPermission::AccessRolesAssign)?;
 
         match store::add_role(&admin.services().db, Actor::Admin, id.0, role_id.0).await {
-            Ok(()) => Ok(AddTargetRoleResponse::Created),
+            Ok(change) => {
+                change.audit(admin.changed_by());
+                Ok(AddTargetRoleResponse::Created)
+            }
             Err(err @ (ResourceError::RoleAlreadyAssigned | ResourceError::OwnedBy(_))) => {
                 Ok(AddTargetRoleResponse::Conflict(Json(err.to_string())))
             }
@@ -390,7 +393,10 @@ impl RolesApi {
         admin.require(AdminPermission::AccessRolesAssign)?;
 
         match store::remove_role(&admin.services().db, Actor::Admin, id.0, role_id.0).await {
-            Ok(()) => Ok(DeleteTargetRoleResponse::Deleted),
+            Ok(change) => {
+                change.audit(admin.changed_by());
+                Ok(DeleteTargetRoleResponse::Deleted)
+            }
             Err(ResourceError::NotFound) => Ok(DeleteTargetRoleResponse::NotFound),
             Err(err @ ResourceError::OwnedBy(_)) => {
                 Ok(DeleteTargetRoleResponse::Conflict(Json(err.to_string())))

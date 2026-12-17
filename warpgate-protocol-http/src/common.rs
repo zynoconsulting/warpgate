@@ -18,7 +18,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 use warpgate_common::auth::{AuthResult, AuthState, AuthStateUserInfo, CredentialKind};
 use warpgate_common::helpers::username::username_eq_ci;
-use warpgate_common::{Protocol, UserId, UserSessionId, WarpgateError};
+use warpgate_common::{Protocol, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 pub use warpgate_common_http::auth::is_localhost_host;
 use warpgate_common_http::ext::{construct_external_url, is_navigation_request};
@@ -28,7 +28,7 @@ use warpgate_common_http::{
     X_WARPGATE_CLUSTER_IDENTITY, X_WARPGATE_CLUSTER_IDENTITY_TOKEN, X_WARPGATE_TOKEN,
     is_cluster_peer_request,
 };
-use warpgate_core::{ConfigProvider, ValidatedApiToken, vet_credential_bearer};
+use warpgate_core::{ConfigProvider, vet_credential_bearer};
 use warpgate_db_entities::User;
 use warpgate_sso::WarpgateIdToken;
 
@@ -449,27 +449,6 @@ pub async fn authorize_session(
         rotation.apply(session).await?;
     }
 
-    // A ticket-backed cookie session that then logs in as a full user must
-    // not keep whatever was still running (or being watched) under the
-    // grant it started with — merely dropping the watcher would leave an
-    // already-open stream immune to that ticket's later revocation.
-    // Detaching the node-local session-store entry fires its close_sender,
-    // ending anything still served through it here, and drops this node's
-    // handle so the next request re-adopts fresh state with no leftover
-    // watcher — the same mechanism the UserSessionAlreadyAttributed branch
-    // above already relies on.
-    //
-    // Only when the previous authorization was actually a ticket, though:
-    // a same-user step-up re-auth (web_auth_max_age_seconds) or an SSO
-    // re-login has no stale grant to protect against, and detaching there
-    // would needlessly kill this browser's already-open websockets/streams.
-    if matches!(
-        session.get_auth(),
-        Some(SessionAuthorization::Ticket { .. })
-    ) {
-        session_middleware.lock().await.remove_session(session);
-    }
-
     session.set_auth(SessionAuthorization::User {
         user_id: user_info.id,
         username: user_info.username,
@@ -495,35 +474,26 @@ async fn cluster_request_authorization(
     let Some(user_id) = header.to_str().ok().and_then(|s| s.parse::<Uuid>().ok()) else {
         return Ok(None);
     };
-    let user = User::Entity::find_by_id(UserId(user_id))
+    Ok(User::Entity::find_by_id(warpgate_common::UserId(user_id))
         .one(&ctx.services().db)
         .await
-        .map_err(poem::error::InternalServerError)?;
-    user.map(|user| forwarded_user_authorization(user.id, user.username, req))
-        .transpose()
-}
-
-fn forwarded_user_authorization(
-    user_id: UserId,
-    username: String,
-    req: &Request,
-) -> poem::Result<RequestAuthorization> {
-    if let Some(header) = req.headers().get(&X_WARPGATE_CLUSTER_IDENTITY_TOKEN) {
-        // Keep both authentication provenance and the fork's API selections.
-        // A bare upstream marker or malformed permissions must fail closed.
-        let permissions =
-            serde_json::from_slice(header.as_bytes()).map_err(poem::error::BadRequest)?;
-        Ok(RequestAuthorization::UserToken {
-            user_id,
-            username,
-            permissions,
-        })
-    } else {
-        Ok(RequestAuthorization::Session(SessionAuthorization::User {
-            user_id,
-            username,
+        .map_err(poem::error::InternalServerError)?
+        .map(|user| {
+            if req
+                .headers()
+                .contains_key(&X_WARPGATE_CLUSTER_IDENTITY_TOKEN)
+            {
+                RequestAuthorization::UserToken {
+                    user_id: user.id,
+                    username: user.username,
+                }
+            } else {
+                RequestAuthorization::Session(SessionAuthorization::User {
+                    user_id: user.id,
+                    username: user.username,
+                })
+            }
         }))
-    }
 }
 
 /// Resolves an API token to its user, applying the same account-status checks a
@@ -533,7 +503,7 @@ async fn user_for_api_token(
     req: &Request,
     ctx: &UnauthenticatedRequestContext,
     token: &str,
-) -> Result<Option<ValidatedApiToken>, WarpgateError> {
+) -> Result<Option<warpgate_common::User>, WarpgateError> {
     let services = ctx.services();
     let remote_ip = get_client_ip_addr(req, services).await;
 
@@ -550,15 +520,16 @@ async fn user_for_api_token(
         return Ok(None);
     }
 
-    let Some(validated) = services.config_provider.validate_api_token(token).await? else {
+    let Some(token) = services.config_provider.validate_api_token(token).await? else {
         return Ok(None);
     };
+    let user = token.user;
 
-    if !vet_credential_bearer(&services.login_protection, &validated.user, remote_ip).await? {
+    if !vet_credential_bearer(&services.login_protection, &user, remote_ip).await? {
         return Ok(None);
     }
 
-    Ok(Some(validated))
+    Ok(Some(user))
 }
 
 pub async fn inject_request_authorization<E: Endpoint + 'static>(
@@ -642,32 +613,32 @@ pub async fn inject_request_authorization<E: Endpoint + 'static>(
             })
         {
             Some(RequestAuthorization::AdminToken)
-        } else if let Some(validated) = user_for_api_token(&req, &ctx, token_from_header).await? {
+        } else if let Some(user) = user_for_api_token(&req, &ctx, token_from_header).await? {
             let endpoint = format!("{} {}", req.method(), req.uri().path());
-            let allowed = {
-                let config = ctx.services().config.lock().await;
-                config
-                    .store
-                    .http
-                    .user_api_token_allowed_endpoints
-                    .as_ref()
-                    .is_none_or(|list| {
-                        list.iter().any(|e| {
-                            endpoint_pattern_matches(e, req.method().as_str(), req.uri().path())
-                        })
+            let allowed = ctx
+                .services()
+                .config
+                .lock()
+                .await
+                .store
+                .http
+                .user_api_token_allowed_endpoints
+                .as_ref()
+                .is_none_or(|list| {
+                    list.iter().any(|e| {
+                        endpoint_pattern_matches(e, req.method().as_str(), req.uri().path())
                     })
-            };
+                });
             if !allowed {
                 tracing::warn!(
-                    session_username = %validated.user.username,
+                    session_username = %user.username,
                     "API token denied for {endpoint}: not in http.user_api_token_allowed_endpoints"
                 );
                 return Err(poem::Error::from_status(StatusCode::FORBIDDEN));
             }
             Some(RequestAuthorization::UserToken {
-                user_id: validated.user.id,
-                username: validated.user.username,
-                permissions: validated.permissions,
+                user_id: user.id,
+                username: user.username,
             })
         } else {
             None
@@ -677,33 +648,18 @@ pub async fn inject_request_authorization<E: Endpoint + 'static>(
     };
 
     if let Some(auth) = auth {
-        // Check before dispatch/cluster forwarding, including streams and target
-        // proxy routes that do not use the OpenAPI authentication checker.
-        let admin_api = ["/@warpgate/admin/api", "/_warpgate/admin/api"]
-            .iter()
-            .any(|prefix| {
-                req.original_uri()
-                    .path()
-                    .strip_prefix(prefix)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-            });
-        let allowed = if admin_api {
-            auth.allows_admin_api()
-        } else {
-            auth.allows_user_api()
-        };
-        if !allowed {
-            return Err(poem::Error::from_string(
-                "API access is disabled for this token",
-                StatusCode::FORBIDDEN,
-            ));
-        }
-        // additional span to include the session_username for token requests
+        // The only place the user enters the request's log span: before this
+        // point the cookie may still be rejected
         let span = match &auth {
             RequestAuthorization::UserToken { username, .. } => {
                 tracing::info_span!("API token", session_username = %username)
             }
-            _ => tracing::Span::none(),
+            RequestAuthorization::Session(auth) => {
+                tracing::info_span!("Session", session_username = %auth.username())
+            }
+            RequestAuthorization::AdminToken | RequestAuthorization::ClusterPeer => {
+                tracing::Span::none()
+            }
         };
         // build context and attach it instead of raw authorization
         let actx = ctx.to_authenticated(auth);
@@ -716,49 +672,7 @@ pub async fn inject_request_authorization<E: Endpoint + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use warpgate_common::UserId;
-
     use super::{StatusCode, gateway_redirect, host_is_subdomain_of_or_equal};
-
-    #[test]
-    fn forwarded_user_keeps_token_permissions_and_session_provenance() {
-        use poem::Request;
-        use uuid::Uuid;
-        use warpgate_common::ApiTokenPermissions;
-        use warpgate_common_http::X_WARPGATE_CLUSTER_IDENTITY_TOKEN;
-
-        let req = Request::builder().finish();
-        let session =
-            super::forwarded_user_authorization(UserId(Uuid::nil()), "alice".into(), &req).unwrap();
-        assert!(session.is_session());
-
-        for (user_api, admin_api) in [(true, false), (false, true), (true, true)] {
-            let value = serde_json::to_string(&ApiTokenPermissions {
-                user_api,
-                admin_api,
-            })
-            .unwrap();
-            let req = Request::builder()
-                .header(X_WARPGATE_CLUSTER_IDENTITY_TOKEN.clone(), value)
-                .finish();
-            let auth =
-                super::forwarded_user_authorization(UserId(Uuid::nil()), "alice".into(), &req)
-                    .unwrap();
-            assert!(!auth.is_session());
-            assert_eq!(auth.allows_user_api(), user_api);
-            assert_eq!(auth.allows_admin_api(), admin_api);
-        }
-
-        for value in ["1", "{}", "null", "not-json"] {
-            let req = Request::builder()
-                .header(X_WARPGATE_CLUSTER_IDENTITY_TOKEN.clone(), value)
-                .finish();
-            assert!(
-                super::forwarded_user_authorization(UserId(Uuid::nil()), "alice".into(), &req)
-                    .is_err()
-            );
-        }
-    }
 
     const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
 

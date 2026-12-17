@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from .api_client import admin_client, sdk
+from .approval_util import default_params
 from .test_cluster_failover import (
     _expire_heartbeat,
     _hard_kill,
@@ -15,30 +16,32 @@ from .test_cluster_failover import (
     _session_ended,
 )
 from .test_kubernetes_user_auth_ticket import (
-    _activate_self_service_ticket,
-    _enable_self_service,
     create_api_token,
     create_target,
     create_ticket,
     login,
     uses_left,
 )
-from .util import wait_port
+from .util import poll, wait_port
 
 # Nodes correlate requests by client IP, which behind a load balancer comes
 # from X-Forwarded-For.
 CLIENT_IP = "203.0.113.7"
 
 
-@pytest.fixture
-def nodes(processes):
+def start_nodes(processes, **peer_args):
     node = processes.start_wg(config_patch={"http": {"trust_x_forwarded_headers": True}})
     wait_port(node.http_port, for_process=node.process, recv=False)
     wait_port(node.kubernetes_port, for_process=node.process, recv=False)
-    peer = processes.start_wg(share_with=node)
+    peer = processes.start_wg(share_with=node, **peer_args)
     wait_port(peer.http_port, for_process=peer.process, recv=False)
     wait_port(peer.kubernetes_port, for_process=peer.process, recv=False)
     return node, peer
+
+
+@pytest.fixture
+def nodes(processes):
+    return start_nodes(processes)
 
 
 def kubernetes_request(wg, bearer, path="/api", timeout=60):
@@ -84,16 +87,6 @@ def pending_kubernetes_approvals(session, wg):
     return [r for r in response.json() if r["protocol"] == "Kubernetes"]
 
 
-def poll(fn, deadline_s=15):
-    deadline = time.monotonic() + deadline_s
-    while time.monotonic() < deadline:
-        value = fn()
-        if value:
-            return value
-        time.sleep(0.25)
-    return fn()
-
-
 def one_session(api, user):
     """Waits for claim-race losers to discard their provisional sessions."""
     sessions = poll(lambda: len(kubernetes_sessions(api, user)) == 1 and kubernetes_sessions(api, user))
@@ -131,6 +124,22 @@ def test_requests_on_both_nodes_share_one_session(nodes, echo_server_port):
         assert len(one_session(api, user).target_sessions) == 1
 
 
+def _activate_self_service_ticket(api, session, url, target):
+    requested = session.post(
+        f"{url}/@warpgate/api/ticket-requests",
+        json={"target_name": target.name, "duration_seconds": 60, "description": "JIT test"},
+        timeout=10,
+    )
+    assert requested.status_code == 201, requested.text
+    request_id = requested.json()["request"]["id"]
+    api.approve_ticket_request(request_id)
+    activated = session.post(
+        f"{url}/@warpgate/api/ticket-requests/{request_id}/activate", timeout=10,
+    )
+    assert activated.status_code == 200, activated.text
+    return activated.json()["request"]["ticket_id"]
+
+
 def test_bounded_self_service_grant_is_reused_on_another_node(nodes, echo_server_port):
     node, peer = nodes
     with admin_client(f"https://localhost:{node.http_port}") as api:
@@ -144,7 +153,11 @@ def test_bounded_self_service_grant_is_reused_on_another_node(nodes, echo_server
             ticket_max_uses=1,
             options=target.options,
         ))
-        _enable_self_service(api)
+        api.update_parameters(default_params(
+            ticket_self_service_enabled=True,
+            ticket_auto_approve_existing_access=False,
+            ticket_request_show_all_targets=True,
+        ))
         url = f"https://localhost:{node.http_port}"
         with login(node, api, user) as session:
             token = create_api_token(session, node)
@@ -165,7 +178,11 @@ def test_join_does_not_replace_a_revoked_grant_with_a_sibling(nodes, echo_server
     with admin_client(f"https://localhost:{node.http_port}") as api:
         user = api.create_user(sdk.CreateUserRequest(username=f"jit-{uuid4()}"))
         target = create_target(api, echo_server_port)
-        _enable_self_service(api)
+        api.update_parameters(default_params(
+            ticket_self_service_enabled=True,
+            ticket_auto_approve_existing_access=False,
+            ticket_request_show_all_targets=True,
+        ))
         url = f"https://localhost:{node.http_port}"
         with login(node, api, user) as session:
             token = create_api_token(session, node)
@@ -341,3 +358,38 @@ def test_closing_a_shared_session_ends_it_on_both_nodes(nodes, echo_server_port)
         assert ticket_request(node, ticket).status_code == 401
         assert ticket_request(peer, ticket).status_code == 401
         assert uses_left(setup, ticket) == 0
+
+
+def test_a_nodes_live_api_recording_is_readable_from_the_other_node(processes, echo_server_port):
+    nodes = node, _ = start_nodes(processes, own_config_dir=True)
+    with admin_client(f"https://localhost:{node.http_port}") as api:
+        # The path is relative to each node's config, so a node has only its own files
+        api.update_parameters(sdk.ParameterUpdate(
+            recordings_storage=sdk.RecordingsStorageConfig(
+                sdk.RecordingsStorageConfigRecordingsDiskConfig(kind="Disk", path="recordings"),
+            ),
+        ))
+        target = create_target(api, echo_server_port)
+        user = user_with_access(api, target)
+        with login(node, api, user) as session:
+            token = create_api_token(session, node)
+
+        for wg in nodes:
+            assert token_request(wg, token, target).status_code == 200
+        recordings = api.get_session_recordings(one_session(api, user).id)
+        # Each node has its own recording and keeps it open while the session lasts
+        assert len(recordings) == 2, recordings
+        assert not any(r.ended for r in recordings), recordings
+
+        def recorded(wg, recording):
+            response = requests.get(
+                f"https://localhost:{wg.http_port}/@warpgate/admin/api/recordings/{recording.id}/data",
+                headers={"X-Warpgate-Token": "token-value"},
+                verify=False,
+                timeout=10,
+            )
+            return response.status_code == 200 and "request_method" in response.text
+
+        for wg in nodes:
+            for recording in recordings:
+                assert poll(lambda: recorded(wg, recording)), (wg.http_port, recording)
