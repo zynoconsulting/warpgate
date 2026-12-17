@@ -10,6 +10,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'warp-tech/warpgate'
     strategy:
       matrix:
         include:
@@ -192,6 +193,7 @@ jobs:
         run: cargo test --all-features -p warpgate-common -p warpgate-core -p warpgate-db-migrations -p warpgate -p warpgate-protocol-ssh
 
   config-schema:
+    if: github.repository == 'warp-tech/warpgate'
     name: Config schema check
     runs-on: ubuntu-24.04
 
