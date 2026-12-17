@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   classify:
-    if: github.event.issue.pull_request == null
+    if: github.repository == 'warp-tech/warpgate' && github.event.issue.pull_request == null
     runs-on: ubuntu-latest
 
     env:
