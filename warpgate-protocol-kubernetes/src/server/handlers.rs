@@ -27,7 +27,7 @@ use warpgate_common_http::{
 };
 use warpgate_core::logging::KubernetesAuditSubject;
 use warpgate_core::recordings::{TerminalRecorder, TerminalRecordingStreamId};
-use warpgate_core::{Services, WarpgateServerHandle};
+use warpgate_core::{Services, SessionsFilter, WarpgateServerHandle, active_ticket_matches};
 
 use crate::audit::{
     PendingRun, StreamOperation, classify_node_run, classify_pod_write, classify_stream,
@@ -257,6 +257,7 @@ pub async fn handle_api_request(
         .path()
         .to_owned();
 
+    let account_login = matches!(&identity, KubernetesIdentity::User { .. });
     let (handle, admitted, closed) =
         correlated_authorization(correlator.0, req, identity, &target, ctx.services()).await?;
     // Close may have arrived after the correlator lookup.
@@ -265,6 +266,24 @@ pub async fn handle_api_request(
     }
 
     let user_session_id = handle.lock().await.user_session_id();
+    if account_login
+        && let Some(ticket_id) = admitted.ticket_id()
+        && !active_ticket_matches(
+            &ctx.services().db,
+            ticket_id,
+            admitted.user_info().id,
+            target.id,
+        )
+        .await?
+    {
+        ctx.services()
+            .close_sessions(SessionsFilter::Sessions {
+                ids: vec![user_session_id],
+            })
+            .await?;
+        return Err(unauthorized());
+    }
+
     let log_span = span_for_request(
         req,
         ctx.services(),

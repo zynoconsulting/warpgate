@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from .api_client import admin_client, sdk
+from .approval_util import default_params
 from .test_cluster_failover import (
     _expire_heartbeat,
     _hard_kill,
@@ -121,6 +122,92 @@ def test_requests_on_both_nodes_share_one_session(nodes, echo_server_port):
             responses = list(pool.map(lambda wg: token_request(wg, token, target), spread))
         assert [r.status_code for r in responses] == [200] * len(spread), [r.text for r in responses]
         assert len(one_session(api, user).target_sessions) == 1
+
+
+def _activate_self_service_ticket(api, session, url, target):
+    requested = session.post(
+        f"{url}/@warpgate/api/ticket-requests",
+        json={"target_name": target.name, "duration_seconds": 60, "description": "JIT test"},
+        timeout=10,
+    )
+    assert requested.status_code == 201, requested.text
+    request_id = requested.json()["request"]["id"]
+    api.approve_ticket_request(request_id)
+    activated = session.post(
+        f"{url}/@warpgate/api/ticket-requests/{request_id}/activate", timeout=10,
+    )
+    assert activated.status_code == 200, activated.text
+    return activated.json()["request"]["ticket_id"]
+
+
+def test_bounded_self_service_grant_is_reused_on_another_node(nodes, echo_server_port):
+    node, peer = nodes
+    with admin_client(f"https://localhost:{node.http_port}") as api:
+        user = api.create_user(sdk.CreateUserRequest(username=f"jit-{uuid4()}"))
+        target = create_target(api, echo_server_port)
+        api.update_target(target.id, sdk.TargetDataRequest(
+            name=target.name,
+            require_approval=False,
+            ticket_requests_disabled=False,
+            ticket_require_approval=False,
+            ticket_max_uses=1,
+            options=target.options,
+        ))
+        api.update_parameters(default_params(
+            ticket_self_service_enabled=True,
+            ticket_auto_approve_existing_access=False,
+            ticket_request_show_all_targets=True,
+        ))
+        url = f"https://localhost:{node.http_port}"
+        with login(node, api, user) as session:
+            token = create_api_token(session, node)
+            ticket_id = _activate_self_service_ticket(api, session, url, target)
+
+        # The opener consumes the only use. The peer must reuse that exact
+        # grant, even though the user has no role and the ticket is exhausted.
+        for wg in [node, peer, node, peer]:
+            response = token_request(wg, token, target)
+            assert response.status_code == 200, response.text
+        recorded = one_session(api, user)
+        assert [str(t.ticket_id) for t in recorded.target_sessions] == [ticket_id]
+        assert next(t.uses_left for t in api.get_tickets() if str(t.id) == ticket_id) == 0
+
+
+def test_join_does_not_replace_a_revoked_grant_with_a_sibling(nodes, echo_server_port):
+    node, peer = nodes
+    with admin_client(f"https://localhost:{node.http_port}") as api:
+        user = api.create_user(sdk.CreateUserRequest(username=f"jit-{uuid4()}"))
+        target = create_target(api, echo_server_port)
+        api.update_parameters(default_params(
+            ticket_self_service_enabled=True,
+            ticket_auto_approve_existing_access=False,
+            ticket_request_show_all_targets=True,
+        ))
+        url = f"https://localhost:{node.http_port}"
+        with login(node, api, user) as session:
+            token = create_api_token(session, node)
+            ticket_id = _activate_self_service_ticket(api, session, url, target)
+            response = token_request(node, token, target)
+            assert response.status_code == 200, response.text
+            original = one_session(api, user)
+            sibling_id = _activate_self_service_ticket(api, session, url, target)
+
+        api.delete_ticket(ticket_id)
+        # Revocation can race the first join. A fresh session may use the
+        # sibling, but the original session must never adopt its grant.
+        response = token_request(peer, token, target)
+        assert response.status_code in (200, 401, 403), response.text
+        if response.status_code == 200:
+            assert any(
+                s.id != original.id and s.ended is None
+                and any(str(t.ticket_id) == sibling_id for t in s.target_sessions)
+                for s in kubernetes_sessions(api, user)
+            ), "a sibling ticket must open a fresh session, not revive the original"
+        original_after = next(s for s in kubernetes_sessions(api, user) if s.id == original.id)
+        assert all(str(t.ticket_id) != sibling_id for t in original_after.target_sessions)
+        assert poll(lambda: next(
+            s for s in kubernetes_sessions(api, user) if s.id == original.id
+        ).ended is not None)
 
 
 def user_needing_web_approval(api, target):
