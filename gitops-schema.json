@@ -125,6 +125,20 @@
           ],
           "type": "object",
           "unevaluatedProperties": false
+        },
+        {
+          "$ref": "#/$defs/KubernetesTargetEphemeralCertificateAuth",
+          "properties": {
+            "kind": {
+              "const": "ephemeral_certificate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
         }
       ]
     },
@@ -141,6 +155,26 @@
         "certificate",
         "private_key"
       ],
+      "type": "object"
+    },
+    "KubernetesTargetEphemeralCertificateAuth": {
+      "properties": {
+        "username": {
+          "description": "Optional Kubernetes username (certificate subject CN) for every\nupstream connection to this target. When omitted, Warpgate preserves\nthe authenticated user's identity as `warpgate:<username>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "validity_seconds": {
+          "default": 300,
+          "description": "Validity of each in-memory upstream certificate. The certificate is\nrenewed for an active Warpgate session before it expires.",
+          "format": "uint32",
+          "maximum": 600,
+          "minimum": 60,
+          "type": "integer"
+        }
+      },
       "type": "object"
     },
     "KubernetesTargetIamRoleAuth": {
