@@ -21,7 +21,8 @@ use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_for_target, validate_ticket, vet_credential_bearer, wait_for_auth_completion,
+    authorize_for_target, authorize_with_active_ticket, resume_active_ticket, validate_ticket,
+    vet_credential_bearer, wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
 use warpgate_tls::{TlsCryptoLevel, configure_http_tls_connector, set_client_certificate};
@@ -246,18 +247,26 @@ pub async fn authorize_kubernetes_target(
     // factor on top of the transport identity; otherwise use the identity directly.
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let authorization = authorize_with_active_ticket(services, &identity, target).await?;
+    Ok(authorization.ok_or_else(unauthorized)?.narrow()?)
 }
 
-/// For joining a session another node admitted. Re-checks roles but skips the
-/// credential policy, which the opener already satisfied.
+/// The opener satisfied the credential policy. Re-check the existing grant
+/// before joining without consuming a use or selecting another ticket.
 pub async fn authorize_kubernetes_join(
     user: &User,
     target: Target,
+    ticket_id: Option<Uuid>,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    match ticket_id {
+        Some(id) => {
+            let authorization = resume_active_ticket(&services.db, &identity, target, id).await?;
+            Ok(authorization.ok_or_else(unauthorized)?.narrow()?)
+        }
+        None => authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await,
+    }
 }
 
 fn target_not_found(target_name: &str) -> poem::Error {
