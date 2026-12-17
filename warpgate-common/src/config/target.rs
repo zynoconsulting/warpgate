@@ -552,7 +552,7 @@ impl Default for RdpTargetAuth {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
 pub struct TargetKubernetesOptions {
     #[serde(default = "_default_empty_string")]
     pub cluster_url: String,
@@ -569,6 +569,41 @@ pub struct TargetKubernetesOptions {
     #[serde(default)]
     pub impersonation: KubernetesImpersonation,
 }
+
+// Older admin API clients omit impersonation. Resolve the same default as
+// persisted targets while keeping the enum reference intact for client generation.
+#[derive(Object)]
+#[oai(rename = "TargetKubernetesOptions")]
+struct ApiTargetKubernetesOptions {
+    cluster_url: String,
+    tls: Tls,
+    auth: KubernetesTargetAuth,
+    impersonation: Option<KubernetesImpersonation>,
+}
+
+impl From<ApiTargetKubernetesOptions> for TargetKubernetesOptions {
+    fn from(options: ApiTargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: options.impersonation.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<TargetKubernetesOptions> for ApiTargetKubernetesOptions {
+    fn from(options: TargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: Some(options.impersonation),
+        }
+    }
+}
+
+openapi_object_via!(TargetKubernetesOptions, ApiTargetKubernetesOptions);
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
 pub enum KubernetesImpersonation {
@@ -1277,6 +1312,23 @@ mod tests {
             assert!(tls.verify);
             assert_eq!(tls, Tls::default());
         }
+    }
+
+    #[test]
+    fn kubernetes_admin_api_uses_default_impersonation_when_omitted() {
+        use poem_openapi::types::ParseFromJSON;
+
+        let request = json!({
+            "cluster_url": "https://kubernetes.example.com",
+            "tls": { "mode": "Required", "verify": false },
+            "auth": {
+                "kind": "EphemeralCertificate",
+                "validity_seconds": 300,
+                "username": "warpgate-operator"
+            }
+        });
+        let options = TargetKubernetesOptions::parse_from_json(Some(request)).unwrap();
+        assert_eq!(options.impersonation, KubernetesImpersonation::Off);
     }
 
     #[test]
