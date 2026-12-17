@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sea_orm::{
@@ -10,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, broadcast};
+use tokio::time::Instant;
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::{
-    NodeId, PostQuantumPolicy, Protocol, Target, UserId, UserSessionId, WarpgateError,
+    NodeId, PostQuantumPolicy, Protocol, Target, TargetSessionId, UserId, UserSessionId,
+    WarpgateError,
 };
 use warpgate_db_entities::{SessionApprovalRequest, TargetSession, UserSession};
 
@@ -297,6 +300,7 @@ impl SharedSessionHandle {
 }
 
 pub struct UserSessionState {
+    active_ticket: Option<Uuid>,
     pub remote_address: Option<SocketAddr>,
     pub user_info: Option<AuthStateUserInfo>,
     pub handle: SharedSessionHandle,
@@ -360,6 +364,7 @@ impl UserSessionState {
     ) -> Self {
         Self {
             remote_address: init.remote_address,
+            active_ticket: None,
             user_info: None,
             handle: SharedSessionHandle::new(init.handle),
             target: None,
@@ -367,6 +372,80 @@ impl UserSessionState {
             rate_limiter_handles: vec![],
             pre_auth,
         }
+    }
+
+    /// Native closure persists the ended session before notifying peers. A
+    /// local connection can miss that notification, so also verify its stored
+    /// session while the grant is active. Enforce its known deadline even when
+    /// the database is unavailable.
+    pub(crate) async fn watch_ticket(
+        state: &Arc<Mutex<Self>>,
+        db: DatabaseConnection,
+        target_session: TargetSessionId,
+        ticket: Uuid,
+        expires: Option<OffsetDateTime>,
+    ) {
+        {
+            let mut state = state.lock().await;
+            if state.active_ticket == Some(ticket) {
+                return;
+            }
+            state.active_ticket = Some(ticket);
+        }
+        let state = Arc::downgrade(state);
+        tokio::spawn(async move {
+            const POLL: Duration = Duration::from_secs(5);
+            const MAX_UNCONFIRMED: Duration = Duration::from_secs(15);
+
+            let mut confirmed = Instant::now();
+            loop {
+                let until_expiry = || {
+                    expires.map_or(POLL, |deadline| {
+                        (deadline - OffsetDateTime::now_utc())
+                            .max(time::Duration::ZERO)
+                            .unsigned_abs()
+                    })
+                };
+                let until_unconfirmed = || MAX_UNCONFIRMED.saturating_sub(confirmed.elapsed());
+                tokio::time::sleep(POLL.min(until_expiry()).min(until_unconfirmed())).await;
+                let Some(state) = state.upgrade() else {
+                    break;
+                };
+
+                let expired =
+                    || expires.is_some_and(|deadline| deadline <= OffsetDateTime::now_utc());
+                if !expired() {
+                    let timeout = POLL.min(until_expiry()).min(until_unconfirmed());
+                    let result = tokio::time::timeout(
+                        timeout,
+                        TargetSession::Entity::find_by_id(target_session).one(&db),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(Some(row)))
+                            if row.ended.is_none() && row.ticket_id == Some(ticket) =>
+                        {
+                            confirmed = Instant::now();
+                            if !expired() {
+                                continue;
+                            }
+                        }
+                        Err(_) | Ok(Err(_))
+                            if !expired() && confirmed.elapsed() < MAX_UNCONFIRMED =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let state = state.lock().await;
+                if state.active_ticket == Some(ticket) {
+                    state.handle.close();
+                }
+                break;
+            }
+        });
     }
 
     pub(crate) const fn pre_auth(&self) -> Option<&PreAuth> {
@@ -396,6 +475,40 @@ mod tests {
 
     impl SessionHandle for TestHandle {
         fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn observed_ticket_deadline_closes_a_session_with_no_database_connection() {
+        struct CloseSignal(tokio_util::sync::CancellationToken);
+
+        impl SessionHandle for CloseSignal {
+            fn close(&mut self) {
+                self.0.cancel();
+            }
+        }
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.clone().close().await.unwrap();
+        let closed = tokio_util::sync::CancellationToken::new();
+        let state = Arc::new(Mutex::new(UserSessionState::new(
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(CloseSignal(closed.clone())),
+            },
+            broadcast::channel(2).0,
+            None,
+        )));
+        UserSessionState::watch_ticket(
+            &state,
+            db,
+            TargetSessionId(Uuid::new_v4()),
+            Uuid::new_v4(),
+            Some(OffsetDateTime::now_utc() + time::Duration::milliseconds(50)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), closed.cancelled())
+            .await
+            .unwrap();
     }
 
     fn target() -> Target {

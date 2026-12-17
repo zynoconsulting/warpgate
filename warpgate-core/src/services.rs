@@ -118,13 +118,22 @@ impl Services {
         &self,
         ticket_id: Uuid,
     ) -> Result<(), WarpgateError> {
-        let admitted = TargetSession::open_user_sessions_admitted_by_tickets(
-            &self.db,
+        let txn = begin_write(&self.db).await?;
+        let ticket = Ticket::lock_for_update(&txn, ticket_id).await?;
+        if ticket.is_none() {
+            return Ok(());
+        }
+        let mut admitted = TargetSession::open_user_sessions_admitted_by_tickets(
+            &txn,
             Ticket::Column::Id.eq(ticket_id),
         )
         .await?;
+        admitted.sort_unstable_by_key(|id| id.0);
+        let mut ended = Vec::with_capacity(admitted.len());
+        for id in &admitted {
+            ended.push(crate::user_sessions::revoke_in_transaction(&txn, *id).await?);
+        }
 
-        let txn = begin_write(&self.db).await?;
         TicketRequest::Entity::delete_many()
             .filter(TicketRequest::Column::TicketId.eq(Some(ticket_id)))
             .exec(&txn)
@@ -132,8 +141,14 @@ impl Services {
         Ticket::Entity::delete_by_id(ticket_id).exec(&txn).await?;
         txn.commit().await?;
 
-        self.close_admitted_sessions(AdmittedSessions(admitted))
-            .await
+        if !admitted.is_empty() {
+            for session in ended {
+                crate::user_sessions::settle(session, &self.db).await;
+            }
+            self.close_everywhere(&SessionsFilter::Sessions { ids: admitted })
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn close_sessions_of_expired_tickets(&self) -> Result<(), WarpgateError> {

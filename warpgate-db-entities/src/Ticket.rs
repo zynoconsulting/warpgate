@@ -1,3 +1,4 @@
+use sea_orm::DatabaseTransaction;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::ExprTrait;
 use time::OffsetDateTime;
@@ -71,6 +72,20 @@ impl Related<super::Target::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+/// Serialize admission with revocation on PostgreSQL/MySQL. SQLite already
+/// reserves the writer when the transaction starts.
+pub async fn lock_for_update(
+    transaction: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<Option<Model>, WarpgateError> {
+    Entity::update_many()
+        .col_expr(Column::Id, Expr::col(Column::Id))
+        .filter(Column::Id.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(Entity::find_by_id(id).one(transaction).await?)
+}
 
 /// Atomic use spend
 ///
