@@ -5,6 +5,10 @@ use sea_orm_migration::MigrationTrait;
 use sea_orm_migration::prelude::*;
 use warpgate_db_entities::begin_write;
 
+#[path = "m00078_fix_credential_policy_publickey.rs"]
+mod legacy_m00078_fix_credential_policy_publickey;
+#[path = "m00083_fix_credential_policy_publickey.rs"]
+mod legacy_m00083_fix_credential_policy_publickey;
 mod m00001_create_ticket;
 mod m00002_create_session;
 mod m00003_create_recording;
@@ -93,7 +97,9 @@ mod m00085_default_credential_policy;
 mod m00086_jit_session_approval;
 mod m00087_drop_null_target_options;
 mod m00088_ssh_host_keys;
+mod m00089_fix_credential_policy_publickey;
 mod m00089_secret_backends;
+mod m00090_api_token_scopes;
 mod m00090_logo;
 mod m00091_drop_cluster_token;
 mod m00092_http_session_sso_identity;
@@ -116,6 +122,7 @@ mod m00108_ssh_post_quantum_host_key;
 mod m00109_post_quantum_policy;
 mod m00110_ssh_post_quantum_client_key;
 mod m00111_post_quantum_services;
+mod m00112_normalize_legacy_public_keys;
 
 pub(crate) mod helpers;
 
@@ -202,17 +209,21 @@ impl MigratorTrait for Migrator {
             Box::new(m00075_hash_ticket_and_api_token_secrets::Migration),
             Box::new(m00076_open_targets_in_new_tab::Migration),
             Box::new(m00077_session_user_target_id::Migration),
+            Box::new(legacy_m00078_fix_credential_policy_publickey::Migration),
             Box::new(m00078_assignment_composite_pks::Migration),
             Box::new(m00079_unique_target_and_group_names::Migration),
             Box::new(m00080_user_and_target_sessions::Migration),
             Box::new(m00081_http_session_user_session_id::Migration),
             Box::new(m00082_target_session_columns::Migration),
+            Box::new(legacy_m00083_fix_credential_policy_publickey::Migration),
             Box::new(m00083_record_desktop_keyboard_input::Migration),
             Box::new(m00084_mfa_enforcement::Migration),
             Box::new(m00085_default_credential_policy::Migration),
             Box::new(m00086_jit_session_approval::Migration),
             Box::new(m00087_drop_null_target_options::Migration),
             Box::new(m00088_ssh_host_keys::Migration),
+            Box::new(m00089_fix_credential_policy_publickey::Migration),
+            Box::new(m00090_api_token_scopes::Migration),
             Box::new(m00089_secret_backends::Migration),
             Box::new(m00090_logo::Migration),
             Box::new(m00091_drop_cluster_token::Migration),
@@ -236,6 +247,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00109_post_quantum_policy::Migration),
             Box::new(m00110_ssh_post_quantum_client_key::Migration),
             Box::new(m00111_post_quantum_services::Migration),
+            Box::new(m00112_normalize_legacy_public_keys::Migration),
         ]
     }
 }
@@ -369,11 +381,58 @@ pub(crate) async fn migrate_up_to(db: &DatabaseConnection, name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::SqlxSqliteConnector;
+    use sea_orm::ActiveValue::Set;
     use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sea_orm::{ActiveModelTrait, EntityTrait, SqlxSqliteConnector};
+    use sea_orm_migration::{MigrationName, MigratorTrait};
+    use uuid::Uuid;
+    use warpgate_common::UserId;
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::{PublicKeyCredential, User};
 
-    use super::{migrate_database, migrate_database_down, migrate_database_up};
+    use super::{
+        Migrator, legacy_m00078_fix_credential_policy_publickey,
+        legacy_m00083_fix_credential_policy_publickey, migrate_database, migrate_database_down,
+        migrate_database_up,
+    };
+
+    #[test]
+    fn retains_historical_credential_policy_migration_names_in_order() {
+        let migration_78 = legacy_m00078_fix_credential_policy_publickey::Migration;
+        let migration_83 = legacy_m00083_fix_credential_policy_publickey::Migration;
+        assert_eq!(
+            migration_78.name(),
+            "m00078_fix_credential_policy_publickey"
+        );
+        assert_eq!(
+            migration_83.name(),
+            "m00083_fix_credential_policy_publickey"
+        );
+
+        let names: Vec<String> = Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect();
+        let position = |name| {
+            names
+                .iter()
+                .position(|candidate| candidate == name)
+                .unwrap()
+        };
+
+        assert!(
+            position("m00078_fix_credential_policy_publickey")
+                < position("m00078_assignment_composite_pks")
+        );
+        assert!(
+            position("m00083_fix_credential_policy_publickey")
+                < position("m00083_record_desktop_keyboard_input")
+        );
+        assert!(
+            position("m00083_fix_credential_policy_publickey")
+                < position("m00089_fix_credential_policy_publickey")
+        );
+    }
 
     /// The full chain, and a step back and forth, through a pooled file-backed
     /// SQLite connection - the shape a real install uses.
@@ -393,6 +452,52 @@ mod tests {
             .unwrap();
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
+        let fork_steps = Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m00104_ticket_origin")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        migrate_database_up(&db, fork_steps).await.unwrap();
+        let user_id = UserId(Uuid::new_v4());
+        User::ActiveModel {
+            id: Set(user_id),
+            username: Set("legacy-key-user".to_owned()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({ "ssh": ["publickey"] })),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        let fixture = include_str!("../../tests/ssh-keys/wg/client-ed25519.pub").trim();
+        let key = PublicKeyCredential::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user_id),
+            openssh_public_key: Set(fixture.to_owned()),
+            label: Set("existing label".to_owned()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        migrate_database(&db).await.unwrap();
+        let migrated = PublicKeyCredential::Entity::find_by_id(key.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            migrated.openssh_public_key,
+            fixture
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(migrated.user_id, user_id);
+        assert_eq!(migrated.label, key.label);
         migrate_database(&db).await.unwrap();
         migrate_database_down(&db, 1).await.unwrap();
         migrate_database_up(&db, 1).await.unwrap();
