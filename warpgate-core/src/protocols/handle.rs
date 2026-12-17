@@ -11,7 +11,7 @@ use warpgate_common::{
     TargetSessionId, UserSessionId, WarpgateError,
 };
 use warpgate_db_entities::TargetSession::TargetSessionOpenOutcome;
-use warpgate_db_entities::{TargetSession, UserSession};
+use warpgate_db_entities::{TargetSession, Ticket, UserSession};
 
 use crate::logging::AuditEvent;
 use crate::rate_limiting::{RateLimiterRegistry, stack_rate_limiters};
@@ -209,7 +209,7 @@ impl WarpgateServerHandle {
         authorization: &TargetAuthorization<O>,
     ) -> Result<TargetSessionId, WarpgateError> {
         let target = authorization.target();
-        let outcome = TargetSession::open_or_lookup(
+        let (outcome, ticket) = TargetSession::open_or_lookup(
             &self.db,
             TargetSessionId(Uuid::new_v4()),
             self.user_session_id,
@@ -236,6 +236,24 @@ impl WarpgateServerHandle {
             }
             TargetSessionOpenOutcome::AlreadyExists(model) => model,
         };
+        if matches!(
+            self.protocol,
+            Protocol::Ssh | Protocol::Kubernetes | Protocol::MySql | Protocol::Postgres
+        ) && let Some(ticket) = ticket
+            && ticket.origin == Ticket::TicketOrigin::AdminApproved
+        {
+            if target_session.ticket_id != Some(ticket.id) {
+                return Err(WarpgateError::InvalidTicket(ticket.id));
+            }
+            UserSessionState::watch_ticket(
+                &self.user_session_state,
+                self.db.clone(),
+                target_session.id,
+                ticket.id,
+                ticket.expiry,
+            )
+            .await;
+        }
         Ok(target_session.id)
     }
 

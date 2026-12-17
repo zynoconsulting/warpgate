@@ -1,7 +1,9 @@
 //! Ending user sessions, with the audit events and cleanup that follow
 
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+};
 use tracing::error;
 use uuid::Uuid;
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
@@ -62,14 +64,22 @@ pub async fn mark_ended_including_target_sessions(
 /// The definite way to close a session
 pub async fn revoke(db: &DatabaseConnection, id: UserSessionId) -> Result<(), WarpgateError> {
     let transaction = begin_write(db).await?;
-    let ended = mark_ended_in_transaction(&transaction, id).await?;
-    HttpSession::Entity::delete_many()
-        .filter(HttpSession::Column::UserSessionId.eq(id))
-        .exec(&transaction)
-        .await?;
+    let ended = revoke_in_transaction(&transaction, id).await?;
     transaction.commit().await?;
     settle(ended, db).await;
     Ok(())
+}
+
+pub(crate) async fn revoke_in_transaction(
+    transaction: &DatabaseTransaction,
+    id: UserSessionId,
+) -> Result<EndedTargetSessions, WarpgateError> {
+    let ended = mark_ended_in_transaction(transaction, id).await?;
+    HttpSession::Entity::delete_many()
+        .filter(HttpSession::Column::UserSessionId.eq(id))
+        .exec(transaction)
+        .await?;
+    Ok(ended)
 }
 
 /// Returns the ids it ended.
