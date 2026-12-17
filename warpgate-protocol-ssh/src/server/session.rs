@@ -11,6 +11,7 @@ use futures::{Future, FutureExt};
 use russh::keys::{PublicKey, PublicKeyBase64};
 use russh::server::ChannelOpenHandle;
 use russh::{ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Sig};
+use sea_orm::EntityTrait;
 use termcolor::Color;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, broadcast, oneshot};
@@ -27,8 +28,8 @@ use warpgate_common::eventhub::{EventHub, EventSender};
 use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
-    Secret, TargetOptions, TargetSSHOptions, TargetSessionId, UserFacingReason, UserSessionId,
-    WarpgateError,
+    Secret, TargetId, TargetOptions, TargetSSHOptions, TargetSessionId, User, UserFacingReason,
+    UserId, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::approvals::{GateOutcome, GatedConnection};
@@ -39,8 +40,8 @@ use warpgate_core::recordings::{
 };
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TIMEOUT,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_and_spend_ticket,
-    authorize_for_target, authorize_for_target_by_name,
+    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_for_target,
+    authorize_with_active_ticket, resume_active_ticket, validate_ticket,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -141,6 +142,13 @@ struct CachedSuccessfulTicketAuth {
     user_info: AuthStateUserInfo,
 }
 
+/// Repeated authentication messages on this connection share one ticket use.
+struct ActiveTicketGrant {
+    user_id: UserId,
+    target_id: TargetId,
+    ticket_id: Uuid,
+}
+
 #[derive(Debug, Hash, PartialEq, Eq, Clone)]
 pub enum TrafficRecorderKey {
     Tcp(String, u32),
@@ -184,6 +192,7 @@ pub struct ServerSession {
     disconnect_token: CancellationToken,
     keyboard_interactive_state: Option<PendingKeyboardInteractiveAuth>,
     cached_successful_ticket_auth: Option<CachedSuccessfulTicketAuth>,
+    active_ticket_grant: Option<ActiveTicketGrant>,
     allowed_auth_methods: MethodSet,
     /// Track the state of a client snooping around pre-auth
     probe: ProbeState,
@@ -350,6 +359,7 @@ impl ServerSession {
             disconnect_token: CancellationToken::new(),
             keyboard_interactive_state: None,
             cached_successful_ticket_auth: None,
+            active_ticket_grant: None,
             allowed_auth_methods: get_allowed_auth_methods(services).await?,
             probe: ProbeState::NoAttempt,
             pre_auth,
@@ -2522,13 +2532,41 @@ impl ServerSession {
                         let authorization = if target_name.is_empty() {
                             None
                         } else {
-                            let Some(authorization) = authorize_for_target_by_name(
-                                self.services.config_provider.as_ref(),
-                                &identity,
-                                target_name,
-                            )
-                            .await?
-                            else {
+                            let target = self
+                                .services
+                                .config_provider
+                                .get_target_by_name(target_name)
+                                .await?;
+                            let authorization = match target {
+                                Some(target)
+                                    if target.options.protocol() == crate::PROTOCOL_NAME =>
+                                {
+                                    match &self.active_ticket_grant {
+                                        Some(grant)
+                                            if grant.user_id == user_info.id
+                                                && grant.target_id == target.id =>
+                                        {
+                                            resume_active_ticket(
+                                                &self.services.db,
+                                                &identity,
+                                                target,
+                                                grant.ticket_id,
+                                            )
+                                            .await?
+                                        }
+                                        _ => {
+                                            authorize_with_active_ticket(
+                                                &self.services,
+                                                &identity,
+                                                target,
+                                            )
+                                            .await?
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            let Some(authorization) = authorization else {
                                 warn!(
                                     "Target {} not authorized for user {}",
                                     target_name, username
@@ -2537,15 +2575,30 @@ impl ServerSession {
                             };
                             Some(authorization)
                         };
-                        self.authorized_identity = Some(identity);
-                        self._auth_accept(user_info.clone(), authorization).await?;
-                        Ok(AuthResult::Accepted { user_info })
+                        let grant = authorization.as_ref().and_then(|authorization| {
+                            authorization
+                                .ticket_id()
+                                .map(|ticket_id| ActiveTicketGrant {
+                                    user_id: user_info.id,
+                                    target_id: authorization.target().id,
+                                    ticket_id,
+                                })
+                        });
+                        match self._auth_accept(user_info.clone(), authorization).await {
+                            Ok(()) => {
+                                self.authorized_identity = Some(identity);
+                                self.active_ticket_grant = grant;
+                                Ok(AuthResult::Accepted { user_info })
+                            }
+                            Err(WarpgateError::InvalidTicket(_)) => Ok(AuthResult::Rejected),
+                            Err(error) => Err(error.into()),
+                        }
                     }
                     x => Ok(x),
                 }
             }
             AuthSelector::Ticket { secret } => {
-                match authorize_and_spend_ticket(
+                let validated = validate_ticket(
                     &self.services.db,
                     &self.services.login_protection,
                     secret,
@@ -2553,20 +2606,36 @@ impl ServerSession {
                     crate::PROTOCOL_NAME,
                     &self.services.post_quantum_policy().await?,
                 )
-                .await?
+                .await?;
+                let Some(ticket) = validated else {
+                    return Ok(AuthResult::Rejected);
+                };
+                let user = warpgate_db_entities::User::Entity::find_by_id(ticket.user_info().id)
+                    .one(&self.services.db)
+                    .await
+                    .map_err(WarpgateError::from)?
+                    .map(User::try_from)
+                    .transpose()?;
+                // A ticket secret cannot satisfy an explicit SSH credential policy.
+                if user.is_none_or(|user| {
+                    user.credential_policy
+                        .and_then(|policy| policy.ssh)
+                        .is_some_and(|kinds| !kinds.is_empty())
+                }) {
+                    return Ok(AuthResult::Rejected);
+                }
+                let authorization = ticket.spend(&self.services.db).await?;
+                let Some(authorization) = authorization else {
+                    return Ok(AuthResult::Rejected);
+                };
+                let user_info = authorization.user_info().clone();
+                match self
+                    ._auth_accept(user_info.clone(), Some(authorization))
+                    .await
                 {
-                    Some(authorization) => {
-                        info!(
-                            "Authorized for {} with a ticket",
-                            authorization.target().name
-                        );
-                        let user_info = authorization.user_info().clone();
-                        self._auth_accept(user_info.clone(), Some(authorization))
-                            .await?;
-
-                        Ok(AuthResult::Accepted { user_info })
-                    }
-                    None => Ok(AuthResult::Rejected),
+                    Ok(()) => Ok(AuthResult::Accepted { user_info }),
+                    Err(WarpgateError::InvalidTicket(_)) => Ok(AuthResult::Rejected),
+                    Err(error) => Err(error.into()),
                 }
             }
         }
