@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -479,13 +480,28 @@ async fn _handle_normal_request_inner(
         handle,
     } = request;
     let k8s_options = target.options();
-    let target_id = target.id;
+    let (certificate_user, max_age) = match &k8s_options.auth {
+        warpgate_common::KubernetesTargetAuth::EphemeralCertificate(auth) => (
+            auth.username
+                .is_none()
+                .then(|| audit_subject.username.clone()),
+            Duration::from_secs(u64::from(auth.validity_seconds.saturating_sub(15))),
+        ),
+        _ => (None, Duration::MAX),
+    };
+    let cache_key = (target.id, certificate_user);
     let client = upstream_clients
-        .get_or_build(&target_id, k8s_options, || async {
-            create_authenticated_client(k8s_options, services, false)
-                .await?
-                .build()
-                .context("building reqwest client")
+        .get_or_build_with_max_age(&cache_key, k8s_options, max_age, || async {
+            create_authenticated_client(
+                k8s_options,
+                services,
+                false,
+                target.id,
+                &audit_subject.username,
+            )
+            .await?
+            .build()
+            .context("building reqwest client")
         })
         .await?;
 
@@ -496,6 +512,8 @@ async fn _handle_normal_request_inner(
             warpgate_common::KubernetesTargetAuth::Token(_) => "Token",
             warpgate_common::KubernetesTargetAuth::Certificate(_) => "Certificate",
             warpgate_common::KubernetesTargetAuth::IamRole(_) => "IamRole",
+            warpgate_common::KubernetesTargetAuth::EphemeralCertificate(_) =>
+                "EphemeralCertificate",
         }
     );
 
@@ -614,7 +632,7 @@ async fn _handle_normal_request_inner(
     // The cached client's credential may have been rotated or expired upstream;
     // build a fresh one for the next request.
     if status == http::StatusCode::UNAUTHORIZED {
-        upstream_clients.remove(&target_id);
+        upstream_clients.remove(&cache_key);
     }
 
     debug!(
@@ -728,9 +746,15 @@ async fn _handle_websocket_request_inner(
     let k8s_options = target.options();
     let full_url = construct_target_url(req, api_path, k8s_options)?;
 
-    let client = create_authenticated_client(k8s_options, services, true)
-        .await?
-        .build()?;
+    let client = create_authenticated_client(
+        k8s_options,
+        services,
+        true,
+        target.id,
+        &audit_subject.username,
+    )
+    .await?
+    .build()?;
 
     // Classified independently of recording: an audit trail must not depend on
     // whether session recording happens to be switched on.

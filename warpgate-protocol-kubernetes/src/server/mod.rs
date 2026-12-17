@@ -29,9 +29,12 @@ use warpgate_common_http::errors::render_errors;
 /// Cached client reuse time limit, itself limited by the credential lifetime (e.g. EKS token)
 const UPSTREAM_CLIENT_MAX_AGE: Duration = Duration::from_mins(5);
 
-/// Key = target ID
-type UpstreamClientCache =
-    warpgate_common_cache::Cache<TargetId, TargetKubernetesOptions, reqwest::Client>;
+/// Dynamic certificate identities also key the cache by the authenticated username.
+type UpstreamClientCache = warpgate_common_cache::Cache<
+    (TargetId, Option<String>),
+    TargetKubernetesOptions,
+    reqwest::Client,
+>;
 
 pub async fn bind_server(
     services: Services,
