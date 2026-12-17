@@ -1887,3 +1887,74 @@ class TestKubernetesIntegration:
         assert resp.status_code == 401, (
             f"expected 401 for untrusted audience, got {resp.status_code}: {resp.text[:300]}"
         )
+
+    @pytest.mark.asyncio
+    async def test_kubectl_sso_credential_policy_rejects_api_tokens(
+        self, processes: ProcessManager
+    ):
+        """A Kubernetes ``sso`` credential policy accepts a verified OIDC token
+        but rejects an API token for the same user, even though the token
+        proves the same identity and the user has ordinary role-based target
+        access.
+
+        The successful OIDC request deliberately comes first. This also checks
+        that a cached OIDC authorization cannot be reused by the same user's
+        API token on the same target and source IP: the correlation key's
+        transport credential (see `correlator.rs`) keeps the two sessions apart.
+        """
+        target_role = f"k8s-oidc-role-{uuid.uuid4()}"
+        oidc_port, redirect_uri = self._start_oidc_mock_for_roles(processes, [])
+        wg, target_name, _k3s = self._start_wg_and_k3s_target(
+            processes,
+            oidc_port=oidc_port,
+            role_mappings={},
+            target_role_name=target_role,
+        )
+        url = f"https://localhost:{wg.http_port}"
+
+        # The identity has normal target access, but only a verified OIDC
+        # credential should satisfy its Kubernetes `sso` policy.
+        with admin_client(url) as api:
+            user = api.create_user(
+                sdk.CreateUserRequest(username=f"user-{uuid.uuid4()}")
+            )
+            api.create_password_credential(
+                user.id, sdk.NewPasswordCredential(password="123")
+            )
+            api.create_sso_credential(
+                user.id,
+                sdk.NewSsoCredential(
+                    email="sam.tailor@gmail.com", provider="test-oidc"
+                ),
+            )
+            api.update_user(
+                user.id,
+                sdk.UserDataRequest(
+                    username=user.username,
+                    credential_policy=sdk.UserRequireCredentialsPolicy(
+                        kubernetes=[sdk.CredentialKind.SSO],
+                    ),
+                ),
+            )
+            roles = api.get_roles()
+            role = next(r for r in roles if r.name == target_role)
+            api.add_user_role(user.id, role.id)
+
+        id_token = _obtain_oidc_id_token(oidc_port, redirect_uri)
+        endpoint = f"https://localhost:{wg.kubernetes_port}/{target_name}/version"
+        oidc_response = requests.get(
+            endpoint,
+            headers={"Authorization": f"Bearer {id_token}"},
+            verify=False,
+            timeout=15,
+        )
+        assert oidc_response.status_code == 200, oidc_response.text
+
+        api_token = await _issue_user_token(url, user, "kubernetes-sso-policy-test")
+        api_token_response = requests.get(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_token}"},
+            verify=False,
+            timeout=15,
+        )
+        assert api_token_response.status_code == 401, api_token_response.text
