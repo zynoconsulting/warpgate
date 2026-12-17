@@ -168,6 +168,36 @@ pub async fn authenticate_kubernetes_user(
         return Err(unauthorized());
     };
 
+    match &identity {
+        KubernetesIdentity::User { user, credential } => {
+            let policy = kubernetes_policy(user);
+            if policy.contains(&CredentialKind::Sso)
+                && !matches!(credential, TransportCredential::OidcToken { .. })
+            {
+                return Err(unauthorized());
+            }
+            if policy
+                .iter()
+                .any(|kind| !matches!(kind, CredentialKind::Sso | CredentialKind::WebUserApproval))
+            {
+                return Err(unauthorized());
+            }
+        }
+        // A ticket secret cannot supply either of the user's required factors.
+        KubernetesIdentity::Ticket(ticket) => {
+            let user = warpgate_db_entities::User::Entity::find_by_id(ticket.user_info().id)
+                .one(&services.db)
+                .await
+                .map_err(WarpgateError::from)?
+                .map(User::try_from)
+                .transpose()?
+                .ok_or_else(unauthorized)?;
+            if !kubernetes_policy(&user).is_empty() {
+                return Err(unauthorized());
+            }
+        }
+    }
+
     // Account lockout and the user's IP allow-list, both fail-closed. A ticket's
     // bearer is vetted the same way inside `validate_ticket`.
     if let KubernetesIdentity::User { user, .. } = &identity
@@ -185,6 +215,13 @@ pub async fn authenticate_kubernetes_user(
     }
 
     Ok(identity)
+}
+
+fn kubernetes_policy(user: &User) -> &[CredentialKind] {
+    user.credential_policy
+        .as_ref()
+        .and_then(|policy| policy.kubernetes.as_deref())
+        .unwrap_or_default()
 }
 
 /// Authorize an already-authenticated user for a Kubernetes target, applying the
@@ -249,8 +286,8 @@ pub async fn resolve_kubernetes_target(
 /// Transport authentication (WG API token, OIDC token, or client certificate)
 /// establishes *who* the caller is — it is the identity, verified out of band by
 /// [`authenticate`]. The Kubernetes credential policy only layers an optional
-/// web-approval factor on top, the one factor a non-interactive client can
-/// satisfy, so no transport credential is ever submitted to the auth state here.
+/// web-approval factor on top. A required SSO factor was already checked
+/// against the verified transport credential on this request.
 ///
 /// With no policy the transport identity is used directly — unless global MFA
 /// enforcement adds a factor for Kubernetes (see `mfa_required_factor`).
@@ -265,13 +302,7 @@ async fn authorize_kubernetes_identity(
     target_name: &str,
     session_id: UserSessionId,
 ) -> poem::Result<AuthorizedIdentity> {
-    let policy_configured = user
-        .credential_policy
-        .as_ref()
-        .and_then(|p| p.kubernetes.as_ref())
-        .is_some_and(|kinds| !kinds.is_empty());
-
-    if !policy_configured {
+    if !kubernetes_policy(user).contains(&CredentialKind::WebUserApproval) {
         let parameters = Parameters::Entity::get(&services.db)
             .await
             .map_err(WarpgateError::from)?;
