@@ -9554,8 +9554,7 @@
         "required": [
           "cluster_url",
           "tls",
-          "auth",
-          "impersonation"
+          "auth"
         ],
         "properties": {
           "cluster_url": {
