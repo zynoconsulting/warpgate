@@ -1,11 +1,10 @@
-use warpgate_common::TargetId;
+use sea_orm::QuerySelect;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::IntoCondition;
-use sea_orm::QuerySelect;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::{
-    NodeId, StoredSecrets, Target, TargetSessionId, UserSessionId, WarpgateError,
+    NodeId, StoredSecrets, Target, TargetId, TargetSessionId, UserSessionId, WarpgateError,
 };
 
 use crate::{TargetSession, begin_write};
@@ -89,6 +88,19 @@ pub async fn open_or_lookup(
     use sea_orm::ActiveValue::Set;
 
     let transaction = begin_write(db).await?;
+    // Take the ticket lock before the session lock, the same order used by
+    // ticket revocation. A revoked or expired grant cannot admit a late session.
+    if let Some(id) = ticket_id {
+        let ticket = super::Ticket::lock_for_update(&transaction, id).await?;
+        if !ticket.is_some_and(|ticket| {
+            ticket.target_id == target.id
+                && ticket
+                    .expiry
+                    .is_none_or(|expiry| expiry > OffsetDateTime::now_utc())
+        }) {
+            return Err(WarpgateError::InvalidTicket(id));
+        }
+    }
     let Some(parent) = super::UserSession::lock_for_update(&transaction, user_session_id).await?
     else {
         return Err(WarpgateError::UserSessionEnded);

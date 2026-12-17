@@ -9,7 +9,9 @@ mod sso_user;
 
 pub use db::DatabaseConfigProvider;
 use enum_dispatch::enum_dispatch;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Select,
+};
 pub use sso_user::resolve_and_map_sso_user;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -26,6 +28,7 @@ use warpgate_common::{
 use warpgate_db_entities as e;
 use warpgate_sso::SsoProviderConfig;
 
+use crate::Services;
 use crate::login_protection::LoginProtectionService;
 
 #[enum_dispatch]
@@ -331,6 +334,104 @@ pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
         Some(target) => authorize_for_target(config_provider, identity, target).await,
         None => Ok(None),
     }
+}
+
+fn active_approved_tickets(user_id: UserId, target_id: TargetId) -> Select<e::Ticket::Entity> {
+    e::Ticket::Entity::find()
+        .filter(e::Ticket::Column::UserId.eq(user_id))
+        .filter(e::Ticket::Column::TargetId.eq(target_id))
+        .filter(e::Ticket::Column::Origin.eq(e::Ticket::TicketOrigin::AdminApproved))
+        .filter(
+            Condition::any()
+                .add(e::Ticket::Column::Expiry.is_null())
+                .add(e::Ticket::Column::Expiry.gt(OffsetDateTime::now_utc())),
+        )
+}
+
+/// After account authentication, prefer standing access, then an activated,
+/// manually approved ticket. Autoapproved tickets require standing role access
+/// upstream and therefore must not supply this fallback.
+pub async fn authorize_with_active_ticket(
+    services: &Services,
+    identity: &AuthorizedIdentity,
+    target: Target,
+) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    if target.options.protocol() != identity.protocol() {
+        return Ok(None);
+    }
+    let role_granted = services
+        .config_provider
+        .authorize_target_by_id(identity.user_info().id, target.id)
+        .await?;
+    if role_granted {
+        return Ok(Some(TargetAuthorization::new(
+            identity.user_info().clone(),
+            target,
+            identity.protocol(),
+            None,
+        )));
+    }
+
+    let tickets = active_approved_tickets(identity.user_info().id, target.id)
+        .order_by_desc(e::Ticket::Column::Created)
+        .order_by_asc(e::Ticket::Column::Id)
+        .all(&services.db)
+        .await?;
+    let unlimited = tickets.iter().filter(|ticket| ticket.uses_left.is_none());
+    let bounded = tickets
+        .iter()
+        .filter(|ticket| ticket.uses_left.is_some_and(|left| left > 0));
+    for ticket in unlimited.chain(bounded) {
+        match e::Ticket::spend_use(&services.db, ticket.id).await {
+            Ok(()) => {
+                return Ok(Some(TargetAuthorization::new(
+                    identity.user_info().clone(),
+                    target,
+                    identity.protocol(),
+                    Some(ticket.id),
+                )));
+            }
+            Err(WarpgateError::InvalidTicket(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(None)
+}
+
+/// Check the original grant without charging another use or switching tickets.
+pub async fn active_ticket_matches(
+    db: &DatabaseConnection,
+    ticket_id: Uuid,
+    user_id: UserId,
+    target_id: TargetId,
+) -> Result<bool, WarpgateError> {
+    Ok(active_approved_tickets(user_id, target_id)
+        .filter(e::Ticket::Column::Id.eq(ticket_id))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// Recreate the authorization for a session that has already spent its use.
+pub async fn resume_active_ticket(
+    db: &DatabaseConnection,
+    identity: &AuthorizedIdentity,
+    target: Target,
+    ticket_id: Uuid,
+) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    if target.options.protocol() != identity.protocol()
+        || !active_ticket_matches(db, ticket_id, identity.user_info().id, target.id).await?
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(TargetAuthorization::new(
+        identity.user_info().clone(),
+        target,
+        identity.protocol(),
+        Some(ticket_id),
+    )))
 }
 
 pub async fn authorize_and_spend_ticket(
