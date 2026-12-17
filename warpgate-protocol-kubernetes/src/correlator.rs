@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use poem::Request;
+use sea_orm::EntityTrait;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use uuid::Uuid;
 use warpgate_common::auth::{AuthResult, AuthStateUserInfo, RememberApprovalBy};
 use warpgate_common::{
     SpecificTarget, Target, TargetId, TargetKubernetesOptions, TargetSessionId, UserId,
@@ -20,6 +22,7 @@ use warpgate_core::{
     UserSessionStateInit, WarpgateServerHandle,
 };
 use warpgate_db_entities::KubernetesSession::{self, Claim};
+use warpgate_db_entities::TargetSession;
 
 use crate::recording::{KubernetesRecorder, SessionRecordingMetadata};
 use crate::server::auth::{
@@ -150,6 +153,10 @@ impl KubernetesTargetSession {
 
     pub const fn id(&self) -> TargetSessionId {
         self.admitted.id()
+    }
+
+    pub fn ticket_id(&self) -> Option<Uuid> {
+        self.admitted.ticket_id()
     }
 
     pub fn user_info(&self) -> &AuthStateUserInfo {
@@ -552,11 +559,26 @@ async fn join_admitted(
     } = local;
 
     let joined = async {
+        let user_session_id = handle.lock().await.user_session_id();
+        let row = TargetSession::Entity::find_by_id(target_session_id)
+            .one(&services.db)
+            .await
+            .map_err(WarpgateError::from)?;
+        let row = row
+            .filter(|row| {
+                row.ended.is_none()
+                    && row.user_session_id == user_session_id
+                    && row.target_id == target.id
+            })
+            .ok_or_else(unauthorized)?;
         let resolved = match identity {
             KubernetesIdentity::User { user, .. } => {
-                authorize_kubernetes_join(&user, target, services).await?
+                authorize_kubernetes_join(&user, target, row.ticket_id, services).await?
             }
-            KubernetesIdentity::Ticket(ticket) => ticket.join().narrow()?,
+            KubernetesIdentity::Ticket(ticket) if row.ticket_id == Some(ticket.id()) => {
+                ticket.join().narrow()?
+            }
+            KubernetesIdentity::Ticket(_) => return Err(unauthorized()),
         };
         let started = handle.lock().await.start_target_session(resolved).await;
         match started {
