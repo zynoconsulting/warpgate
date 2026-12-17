@@ -67,6 +67,10 @@ macro_rules! openapi_object_via {
     };
 }
 
+pub const KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS: u32 = 5 * 60;
+pub const KUBERNETES_EPHEMERAL_CERTIFICATE_MIN_VALIDITY_SECONDS: u32 = 60;
+pub const KUBERNETES_EPHEMERAL_CERTIFICATE_MAX_VALIDITY_SECONDS: u32 = 10 * 60;
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
 pub struct KubernetesTargetCertificateAuth {
     #[schemars(with = "String")]
@@ -548,7 +552,7 @@ impl Default for RdpTargetAuth {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
 pub struct TargetKubernetesOptions {
     #[serde(default = "_default_empty_string")]
     pub cluster_url: String,
@@ -565,6 +569,41 @@ pub struct TargetKubernetesOptions {
     #[serde(default)]
     pub impersonation: KubernetesImpersonation,
 }
+
+// Older admin API clients omit impersonation. Resolve the same default as
+// persisted targets while keeping the enum reference intact for client generation.
+#[derive(Object)]
+#[oai(rename = "TargetKubernetesOptions")]
+struct ApiTargetKubernetesOptions {
+    cluster_url: String,
+    tls: Tls,
+    auth: KubernetesTargetAuth,
+    impersonation: Option<KubernetesImpersonation>,
+}
+
+impl From<ApiTargetKubernetesOptions> for TargetKubernetesOptions {
+    fn from(options: ApiTargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: options.impersonation.unwrap_or_default(),
+        }
+    }
+}
+
+impl From<TargetKubernetesOptions> for ApiTargetKubernetesOptions {
+    fn from(options: TargetKubernetesOptions) -> Self {
+        Self {
+            cluster_url: options.cluster_url,
+            tls: options.tls,
+            auth: options.auth,
+            impersonation: Some(options.impersonation),
+        }
+    }
+}
+
+openapi_object_via!(TargetKubernetesOptions, ApiTargetKubernetesOptions);
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
 pub enum KubernetesImpersonation {
@@ -591,6 +630,8 @@ pub enum KubernetesTargetAuth {
     Certificate(KubernetesTargetCertificateAuth),
     #[serde(rename = "iam_role")]
     IamRole(KubernetesTargetIamRoleAuth),
+    #[serde(rename = "ephemeral_certificate")]
+    EphemeralCertificate(KubernetesTargetEphemeralCertificateAuth),
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
@@ -600,6 +641,68 @@ pub struct KubernetesTargetTokenAuth {
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, Default, JsonSchema)]
 pub struct KubernetesTargetIamRoleAuth {}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+pub struct KubernetesTargetEphemeralCertificateAuth {
+    /// Validity of each in-memory upstream certificate. The certificate is
+    /// renewed for an active Warpgate session before it expires.
+    #[serde(default = "_default_kubernetes_ephemeral_certificate_validity_seconds")]
+    #[schemars(range(min = 60, max = 600))]
+    pub validity_seconds: u32,
+
+    /// Optional Kubernetes username (certificate subject CN) for every
+    /// upstream connection to this target. When omitted, Warpgate preserves
+    /// the authenticated user's identity as `warpgate:<username>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+fn _default_kubernetes_ephemeral_certificate_validity_seconds() -> u32 {
+    KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS
+}
+
+impl Default for KubernetesTargetEphemeralCertificateAuth {
+    fn default() -> Self {
+        Self {
+            validity_seconds: KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS,
+            username: None,
+        }
+    }
+}
+
+impl KubernetesTargetEphemeralCertificateAuth {
+    pub fn validate(&self) -> Result<(), String> {
+        if (KUBERNETES_EPHEMERAL_CERTIFICATE_MIN_VALIDITY_SECONDS
+            ..=KUBERNETES_EPHEMERAL_CERTIFICATE_MAX_VALIDITY_SECONDS)
+            .contains(&self.validity_seconds)
+        {
+            if let Some(username) = &self.username
+                && (username.trim().is_empty() || username.starts_with("system:"))
+            {
+                return Err(
+                    "Kubernetes ephemeral certificate username must be non-empty and must not start with `system:`"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+
+        Err(format!(
+            "Kubernetes ephemeral certificate validity must be between {} and {} seconds",
+            KUBERNETES_EPHEMERAL_CERTIFICATE_MIN_VALIDITY_SECONDS,
+            KUBERNETES_EPHEMERAL_CERTIFICATE_MAX_VALIDITY_SECONDS,
+        ))
+    }
+}
+
+impl TargetKubernetesOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        if let KubernetesTargetAuth::EphemeralCertificate(auth) = &self.auth {
+            auth.validate()?;
+        }
+        Ok(())
+    }
+}
 
 impl Default for KubernetesTargetAuth {
     fn default() -> Self {
@@ -788,7 +891,9 @@ impl TargetSecrets for TargetKubernetesOptions {
         match &mut self.auth {
             KubernetesTargetAuth::Token(auth) => vec![&mut auth.token],
             KubernetesTargetAuth::Certificate(auth) => vec![&mut auth.private_key],
-            KubernetesTargetAuth::IamRole(_) => vec![],
+            KubernetesTargetAuth::IamRole(_) | KubernetesTargetAuth::EphemeralCertificate(_) => {
+                vec![]
+            }
         }
     }
 }
@@ -884,7 +989,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DatabaseTargetAuth, DatabaseTargetIamRoleAuth, DatabaseTargetPasswordAuth, MaybeSecretRef,
+        DatabaseTargetAuth, DatabaseTargetIamRoleAuth, DatabaseTargetPasswordAuth,
+        KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS, KubernetesImpersonation,
+        KubernetesTargetAuth, KubernetesTargetEphemeralCertificateAuth, MaybeSecretRef,
         PostQuantumPolicy, PostgresProtocolVersion, Protocol, RdpTargetCompression, RdpTlsSecurity,
         SSHTargetAuth, SecretRef, SshCryptoLevel, SshTargetCertificateAuth, SshTargetIamRoleAuth,
         SshTargetPasswordAuth, SshTargetPublicKeyAuth, Target, TargetHTTPOptions,
@@ -1205,6 +1312,59 @@ mod tests {
             assert!(tls.verify);
             assert_eq!(tls, Tls::default());
         }
+    }
+
+    #[test]
+    fn kubernetes_admin_api_uses_default_impersonation_when_omitted() {
+        use poem_openapi::types::ParseFromJSON;
+
+        let request = json!({
+            "cluster_url": "https://kubernetes.example.com",
+            "tls": { "mode": "Required", "verify": false },
+            "auth": {
+                "kind": "EphemeralCertificate",
+                "validity_seconds": 300,
+                "username": "warpgate-operator"
+            }
+        });
+        let options = TargetKubernetesOptions::parse_from_json(Some(request)).unwrap();
+        assert_eq!(options.impersonation, KubernetesImpersonation::Off);
+    }
+
+    #[test]
+    fn ephemeral_kubernetes_certificate_validity_is_bounded() {
+        let default_auth = KubernetesTargetEphemeralCertificateAuth::default();
+        assert_eq!(
+            default_auth.validity_seconds,
+            KUBERNETES_EPHEMERAL_CERTIFICATE_DEFAULT_VALIDITY_SECONDS
+        );
+        assert!(default_auth.validate().is_ok());
+
+        let too_short = KubernetesTargetEphemeralCertificateAuth {
+            validity_seconds: 59,
+            username: None,
+        };
+        assert!(too_short.validate().is_err());
+
+        let too_long = KubernetesTargetEphemeralCertificateAuth {
+            validity_seconds: 601,
+            username: None,
+        };
+        assert!(too_long.validate().is_err());
+
+        let reserved_username = KubernetesTargetEphemeralCertificateAuth {
+            validity_seconds: 300,
+            username: Some("system:admin".to_string()),
+        };
+        assert!(reserved_username.validate().is_err());
+
+        let options = TargetKubernetesOptions {
+            cluster_url: "https://kubernetes.example.com".to_string(),
+            tls: Tls::default(),
+            auth: KubernetesTargetAuth::EphemeralCertificate(too_short),
+            impersonation: KubernetesImpersonation::Off,
+        };
+        assert!(options.validate().is_err());
     }
 
     /// Fails when a protocol gains a credential field that `secrets_mut` does not

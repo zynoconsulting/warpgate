@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use poem::Request;
@@ -13,8 +13,8 @@ use warpgate_aws::EksClusterInfo;
 use warpgate_ca::{deserialize_certificate, serialize_certificate_serial};
 use warpgate_common::auth::{AuthResult, AuthState, AuthStateUserInfo, CredentialKind};
 use warpgate_common::{
-    PostQuantumService, Protocol, Secret, Target, TargetKubernetesOptions, TargetOptions, User,
-    UserSessionId, WarpgateError,
+    PostQuantumService, Protocol, Secret, Target, TargetId, TargetKubernetesOptions, TargetOptions,
+    User, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::authorization_token;
 use warpgate_common_http::logging::get_client_ip_addr;
@@ -503,6 +503,8 @@ pub async fn create_authenticated_client(
     k8s_options: &TargetKubernetesOptions,
     services: &Services,
     http1_only: bool,
+    target_id: TargetId,
+    warpgate_username: &str,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
     debug!(
         server_url = ?k8s_options.cluster_url,
@@ -556,6 +558,31 @@ pub async fn create_authenticated_client(
                 key_pem.expose_secret().as_bytes(),
             )
             .context("Invalid client certificate/key for Kubernetes upstream")?;
+        }
+        warpgate_common::KubernetesTargetAuth::EphemeralCertificate(auth) => {
+            auth.validate().map_err(anyhow::Error::msg)?;
+            let parameters = Parameters::Entity::get(&services.db).await?;
+            let (username, groups) = match &auth.username {
+                Some(username) => (username.clone(), Vec::new()),
+                None => (
+                    format!("warpgate:{warpgate_username}"),
+                    vec![format!("warpgate:target:{target_id}")],
+                ),
+            };
+            let identity = warpgate_ca::issue_kubernetes_client_identity(
+                &parameters.ca_certificate_pem,
+                &parameters.ca_private_key_pem,
+                &username,
+                &groups,
+                Duration::from_secs(u64::from(auth.validity_seconds)),
+            )?;
+            set_client_certificate(
+                &mut tls,
+                identity.certificate_pem.as_bytes(),
+                identity.private_key_pem.as_bytes(),
+            )
+            .context("setting ephemeral Kubernetes client certificate")?;
+            client_builder = client_builder.https_only(true);
         }
         warpgate_common::KubernetesTargetAuth::IamRole(_) => {
             // EKS IAM role authentication: generate a token from the cluster URL
