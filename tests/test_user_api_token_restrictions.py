@@ -121,3 +121,35 @@ def test_token_never_satisfies_login_age_policy(shared_wg: WarpgateProcess):
     finally:
         with admin_client(url) as api:
             api.update_parameters(_default_params(web_auth_max_age_seconds=None))
+
+
+def test_admin_can_issue_and_revoke_token_for_local_user(shared_wg: WarpgateProcess):
+    url = f"https://localhost:{shared_wg.http_port}"
+    with admin_client(url) as admin:
+        user = admin.create_user(sdk.CreateUserRequest(username=f"local-{uuid4()}"))
+        other = admin.create_user(sdk.CreateUserRequest(username=f"local-{uuid4()}"))
+
+    endpoint = f"{url}/@warpgate/admin/api/users/{user.id}/api-tokens"
+    admin_headers = {"X-Warpgate-Token": "token-value"}
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    request = {"label": "local agent", "expiry": expiry.isoformat()}
+    assert requests.post(endpoint, json=request, verify=False).status_code == 401
+
+    response = requests.post(endpoint, json=request, headers=admin_headers, verify=False)
+    assert response.status_code == 201
+    issued = response.json()
+    user_headers = {"X-Warpgate-Token": issued["secret"]}
+    profile = f"{url}/@warpgate/api/profile/api-tokens"
+    assert requests.get(profile, headers=user_headers, verify=False).status_code == 200
+    assert requests.post(
+        endpoint, json=request, headers=user_headers, verify=False
+    ).status_code == 401
+
+    other_endpoint = f"{url}/@warpgate/admin/api/users/{other.id}/api-tokens"
+    assert requests.delete(
+        f"{other_endpoint}/{issued['id']}", headers=admin_headers, verify=False
+    ).status_code == 404
+    assert requests.delete(
+        f"{endpoint}/{issued['id']}", headers=admin_headers, verify=False
+    ).status_code == 204
+    assert requests.get(profile, headers=user_headers, verify=False).status_code == 401
