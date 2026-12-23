@@ -43,6 +43,7 @@ mod ticket_requests_detail;
 mod ticket_requests_list;
 mod tickets_detail;
 mod tickets_list;
+mod user_api_tokens;
 pub mod users;
 
 pub use warpgate_common::api::AnySecurityScheme;
@@ -96,6 +97,6 @@ pub fn get() -> impl OpenApi {
             certificate_credentials::DetailApi,
             instance_ca::Api,
         ),
-        (secret_backends::Api, gitops::Api),
+        (secret_backends::Api, gitops::Api, user_api_tokens::Api),
     )
 }
